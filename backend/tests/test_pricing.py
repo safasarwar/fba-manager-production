@@ -109,7 +109,8 @@ def test_unconfirmed_live_write_is_not_reported_as_success(tmp_path):
     api = RecordingApi(confirmed=False)
     with pytest.raises(UnconfirmedMutation):
         change_price(c.session_factory, c.settings, lambda: api, sku=SKU, new_price=40.99,
-                     reason="t", actor="t", dry_run=False)
+                     reason="t", actor="t", dry_run=False,
+                     actor_role="admin", actor_mfa_verified=True)  # the only actor allowed live
     assert api.calls == [(SKU, 40.99)]
     assert price_of(c) == 39.99  # unchanged locally
     assert audits(c)[-1].outcome == "unconfirmed"

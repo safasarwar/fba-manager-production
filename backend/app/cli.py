@@ -6,16 +6,27 @@
   run-job NAME [--key K] run one job now (exit code 1 if it failed)
   run-due                run every job whose interval has elapsed (for cron / Task Scheduler)
   scheduler              run the interval scheduler in the foreground
+
+User management (passwords are prompted for, never passed as arguments):
+  create-user NAME --role viewer|operator|admin [--password-stdin]
+  set-password NAME [--password-stdin]      also signs the user out everywhere
+  set-role NAME ROLE                        also signs the user out everywhere
+  deactivate NAME / activate NAME
+  unlock NAME                               clear a login lockout
+  list-users
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
 
 from sqlalchemy import select
 
+from app.auth.passwords import PasswordPolicyError
+from app.auth.service import ROLES, UserAdminError
 from app.config import get_settings
 from app.container import build_container
 from app.jobs.scheduler import run_due, run_forever
@@ -33,6 +44,42 @@ def _result(r) -> dict:
             "result": r.result}
 
 
+def _read_password(from_stdin: bool) -> str:
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    first = getpass.getpass("New password: ")
+    if first != getpass.getpass("Repeat password: "):
+        raise UserAdminError("Passwords do not match")
+    return first
+
+
+USER_COMMANDS = {"create-user", "set-password", "set-role", "deactivate", "activate", "unlock",
+                 "list-users"}
+
+
+def _user_command(c, args) -> int:
+    actor = f"cli:{getpass.getuser()}"
+    auth = c.auth
+    if args.cmd == "list-users":
+        _print(auth.list_users())
+    elif args.cmd == "create-user":
+        auth.create_user(args.name, _read_password(args.password_stdin), args.role, actor=actor)
+        print(f"Created user '{auth.normalise(args.name)}' with role {args.role}.")
+    elif args.cmd == "set-password":
+        auth.set_password(args.name, _read_password(args.password_stdin), actor=actor)
+        print("Password changed; existing sessions signed out.")
+    elif args.cmd == "set-role":
+        auth.set_role(args.name, args.role, actor=actor)
+        print(f"Role set to {args.role}; existing sessions signed out.")
+    elif args.cmd in ("deactivate", "activate"):
+        auth.set_active(args.name, args.cmd == "activate", actor=actor)
+        print(f"User {args.cmd}d.")
+    elif args.cmd == "unlock":
+        auth.unlock(args.name, actor=actor)
+        print("Login lockout cleared for that username.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -45,6 +92,19 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("run-due")
     sc = sub.add_parser("scheduler")
     sc.add_argument("--tick", type=int, default=60)
+    cu = sub.add_parser("create-user")
+    cu.add_argument("name")
+    cu.add_argument("--role", required=True, choices=ROLES)
+    cu.add_argument("--password-stdin", action="store_true")
+    sp = sub.add_parser("set-password")
+    sp.add_argument("name")
+    sp.add_argument("--password-stdin", action="store_true")
+    sr = sub.add_parser("set-role")
+    sr.add_argument("name")
+    sr.add_argument("role", choices=ROLES)
+    for name in ("deactivate", "activate", "unlock"):
+        sub.add_parser(name).add_argument("name")
+    sub.add_parser("list-users")
     args = parser.parse_args(argv)
 
     settings = get_settings()
@@ -52,6 +112,13 @@ def main(argv: list[str] | None = None) -> int:
     c = build_container(settings)
     banner = f"[{settings.app_mode.value.upper()} MODE]"
     print(banner, file=sys.stderr)
+
+    if args.cmd in USER_COMMANDS:
+        try:
+            return _user_command(c, args)
+        except (UserAdminError, PasswordPolicyError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
 
     if args.cmd == "status":
         with c.session_factory() as s:

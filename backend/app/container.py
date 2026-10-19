@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import sessionmaker
 
+from app.auth.service import AuthService
 from app.config import Settings
 from app.db import init_db, make_engine, make_session_factory
 from app.integrations.factory import ClientFactory
@@ -26,6 +27,7 @@ class Container:
     clients: ClientFactory
     notifier: Notifier
     runner: JobRunner
+    auth: AuthService
 
     def is_empty(self) -> bool:
         with self.session_factory() as s:
@@ -46,4 +48,4 @@ def build_container(settings: Settings, sleep: Callable[[float], None] = time.sl
     clients = ClientFactory(settings)
     notifier = Notifier(settings)
     runner = JobRunner(sf, settings, clients, notifier, JOBS, sleep=sleep)
-    return Container(settings, engine, sf, clients, notifier, runner)
+    return Container(settings, engine, sf, clients, notifier, runner, AuthService(sf, settings))

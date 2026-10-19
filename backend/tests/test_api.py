@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from tests.conftest import login
 
 
 def test_status_reports_mock_mode(client):
@@ -89,6 +90,7 @@ def test_price_change_endpoint(client):
 
 def test_live_app_shows_no_fabricated_data_and_blocks_writes(live_container):
     with TestClient(create_app(live_container.settings, live_container)) as c:
+        login(c, live_container, "admin")
         assert c.get("/api/status").json()["mode"] == "live"
         assert c.get("/api/orders").json() == []
         assert c.get("/api/inventory").json() == []

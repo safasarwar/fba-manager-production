@@ -22,7 +22,7 @@ from app.audit import record_audit
 from app.config import Settings
 from app.integrations.base import IntegrationError, SellingPartnerApi
 from app.models import PriceSnapshot, Product
-from app.safety import MutationBlocked, check_mutation_allowed
+from app.safety import MutationBlocked, check_live_actor, check_mutation_allowed
 
 
 class PriceValidationError(ValueError):
@@ -93,6 +93,8 @@ def change_price(
     actor: str,
     dry_run: bool = True,
     job_run_id: int | None = None,
+    actor_role: str = "viewer",
+    actor_mfa_verified: bool = False,
 ) -> PriceChangeOutcome:
     new_price = round(new_price, 2)
     mode = settings.data_source
@@ -129,6 +131,7 @@ def change_price(
                                       "Dry run - nothing was sent.", aid, is_mock=settings.is_mock)
 
         try:
+            check_live_actor(settings, "pricing", role=actor_role, mfa_verified=actor_mfa_verified)
             check_mutation_allowed(settings, "pricing")
         except MutationBlocked as e:
             audit("blocked", old, error=e.reason)

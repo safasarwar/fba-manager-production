@@ -63,11 +63,35 @@ def seeded(tmp_path, seeded_template) -> Container:
     c.engine.dispose()
 
 
+TEST_PASSWORD = "mock-only test passphrase 42"  # test fixture, never a real credential
+
+
+def ensure_user(container: Container, username: str, role: str) -> None:
+    from app.auth.service import UserAdminError
+
+    try:
+        container.auth.create_user(username, TEST_PASSWORD, role, actor="test")
+    except UserAdminError:
+        pass  # already exists
+
+
+def login(tc: TestClient, container: Container, role: str = "admin",
+          username: str | None = None) -> TestClient:
+    """Log `tc` in through the real endpoint; also sets the CSRF header for later requests."""
+    username = username or f"test-{role}"
+    ensure_user(container, username, role)
+    tc.headers["X-FBA-Request"] = "1"
+    r = tc.post("/api/auth/login", json={"username": username, "password": TEST_PASSWORD})
+    assert r.status_code == 200, r.text
+    return tc
+
+
 @pytest.fixture
 def client(seeded) -> TestClient:
+    """An admin-authenticated client (the existing API tests exercise admin capabilities)."""
     app = create_app(seeded.settings, seeded)
     with TestClient(app) as tc:
-        yield tc
+        yield login(tc, seeded, "admin")
 
 
 @pytest.fixture

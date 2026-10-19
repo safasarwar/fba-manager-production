@@ -12,6 +12,7 @@ from app.integrations.sp_api.mock import MockSellingPartnerApi
 from app.jobs.sanity import SuspectDataError, require_nonempty
 from app.jobs.scheduler import run_due
 from app.main import create_app
+from tests.conftest import login
 from app.models import Alert, InventorySnapshot, JobRun, Order, PpcCampaign, PriceSnapshot, Product
 
 
@@ -155,6 +156,7 @@ def test_scheduler_waits_an_interval_after_a_suspect_run(seeded):
 def test_api_reports_suspect_runs_as_not_successful(seeded):
     use_empty_sp(seeded, "catalog")
     with TestClient(create_app(seeded.settings, seeded)) as c:
+        login(c, seeded, "admin")
         r = c.post("/api/jobs/sync_catalog/run")
         assert r.status_code == 502 and r.json()["status"] == "suspect"
         assert c.get("/api/overview").json()["failed_jobs_24h"] >= 1

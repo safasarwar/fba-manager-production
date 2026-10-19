@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api.routes import router
+from app.api.auth_routes import router as auth_router
+from app.api.routes import public_router, router
 from app.config import BACKEND_DIR, Settings, get_settings
 from app.container import Container, build_container
 from app.integrations.base import (
@@ -44,7 +45,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         yield
         container.engine.dispose()
 
-    app = FastAPI(title="Amazon FBA AI Management System", version=__version__, lifespan=lifespan)
+    docs = settings.docs_enabled  # interactive API docs: development only by default
+    app = FastAPI(title="Amazon FBA AI Management System", version=__version__, lifespan=lifespan,
+                  docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
+                  openapi_url="/openapi.json" if docs else None)
     app.state.container = container
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list,
                        allow_methods=["*"], allow_headers=["*"],
@@ -54,6 +58,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     async def data_mode_header(request: Request, call_next):
         response = await call_next(request)
         response.headers["X-Data-Mode"] = settings.app_mode.value
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     def err(status: int, kind: str, exc: Exception) -> JSONResponse:
@@ -88,6 +96,8 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     async def _integration(_r, e):
         return err(502, "integration_error", e)
 
+    app.include_router(public_router)
+    app.include_router(auth_router)
     app.include_router(router)
 
     # Serve the built dashboard (npm run build) from the same origin when it exists.

@@ -31,6 +31,13 @@ class AppMode(str, Enum):
     LIVE = "live"
 
 
+class Environment(str, Enum):
+    """Deployment environment. Independent of APP_MODE (which picks mock vs live data)."""
+
+    DEVELOPMENT = "development"  # local only, plain http on 127.0.0.1
+    PRODUCTION = "production"    # hosted behind HTTPS: secure cookies forced, API docs off
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=BACKEND_DIR / ".env",
@@ -48,7 +55,18 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     # --- API --------------------------------------------------------------------------------
+    environment: Environment = Environment.DEVELOPMENT
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    api_docs_enabled: bool | None = None  # None -> on in development, off in production
+
+    # --- Authentication ---------------------------------------------------------------------
+    session_idle_minutes: int = Field(default=30, ge=5, le=720)
+    session_max_hours: int = Field(default=8, ge=1, le=72)
+    session_cookie_secure: bool | None = None  # None -> True in production, False in development
+    login_max_failures: int = Field(default=5, ge=3, le=20)
+    login_window_minutes: int = Field(default=15, ge=1, le=1440)
+    login_lockout_minutes: int = Field(default=15, ge=1, le=1440)
+    password_min_length: int = Field(default=12, ge=12, le=128)
 
     # --- Live mutation safety (all three required, live mode only) --------------------------
     live_mutations_enabled: bool = False
@@ -97,6 +115,11 @@ class Settings(BaseSettings):
                 f"LIVE_MUTATION_SCOPES contains unknown scopes {sorted(unknown)}; "
                 f"allowed: {sorted(MUTATION_SCOPES)}"
             )
+        if self.environment is Environment.PRODUCTION:
+            if self.session_cookie_secure is False:
+                raise ValueError("SESSION_COOKIE_SECURE=false is not allowed in production")
+            if any(o.startswith("http://") for o in self.cors_origin_list):
+                raise ValueError("CORS_ORIGINS must all be https:// in production")
         db_name = self.resolved_database_url.rsplit("/", 1)[-1].lower()
         if self.app_mode is AppMode.LIVE and "mock" in db_name:
             raise ValueError("APP_MODE=live must not point DATABASE_URL at a mock database")
@@ -132,6 +155,23 @@ class Settings(BaseSettings):
         )
 
     @property
+    def is_production(self) -> bool:
+        return self.environment is Environment.PRODUCTION
+
+    @property
+    def cookie_secure(self) -> bool:
+        return self.is_production if self.session_cookie_secure is None else self.session_cookie_secure
+
+    @property
+    def session_cookie_name(self) -> str:
+        # The __Host- prefix makes browsers insist on Secure, Path=/ and no Domain attribute.
+        return "__Host-fba_session" if self.cookie_secure else "fba_session"
+
+    @property
+    def docs_enabled(self) -> bool:
+        return (not self.is_production) if self.api_docs_enabled is None else self.api_docs_enabled
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
@@ -143,6 +183,7 @@ class Settings(BaseSettings):
         """Non-secret configuration summary for the status endpoint. Never includes secrets."""
         return {
             "app_mode": self.app_mode.value,
+            "environment": self.environment.value,
             "live_mutations_enabled": self.live_mutations_enabled,
             "live_mutations_armed": self.live_mutations_armed,
             "live_mutation_scopes": sorted(self.live_mutation_scope_set),

@@ -21,6 +21,22 @@ class MutationBlocked(Exception):
         super().__init__(f"Mutation blocked (scope={scope}): {reason}")
 
 
+def check_live_actor(settings: Settings, scope: str, *, role: str, mfa_verified: bool) -> None:
+    """Who may change the live account: only an admin whose session passed two-factor auth.
+
+    Two-factor authentication is not implemented yet, so no session is ever mfa_verified and
+    live mutations remain impossible even if all three switches are set. Building TOTP (see
+    docs/AUTH_PROPOSAL.md) is the deliberate step that unlocks them.
+    """
+    if settings.app_mode is AppMode.MOCK:
+        return
+    if role != "admin":
+        raise MutationBlocked(scope, "only an admin may change the live account")
+    if not mfa_verified:
+        raise MutationBlocked(scope, "live account changes require two-factor authentication, "
+                                     "which is not enabled for this session")
+
+
 def check_mutation_allowed(settings: Settings, scope: str) -> None:
     if scope not in MUTATION_SCOPES:
         raise ValueError(f"Unknown mutation scope {scope!r}")
