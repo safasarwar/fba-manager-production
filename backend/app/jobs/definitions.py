@@ -1,0 +1,260 @@
+"""Built-in jobs. All of them are READ-ONLY with respect to the Amazon account.
+
+Each job pulls from an integration client (mock or live, chosen by APP_MODE), upserts into the
+local database, and raises / resolves alerts. Re-running a job is safe (idempotent upserts).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import timedelta
+
+from sqlalchemy import func, insert, select, update
+
+from app.db import utcnow
+from app.jobs.runner import JobContext, JobDefinition
+from app.models import (
+    AccountHealthSnapshot,
+    InventorySnapshot,
+    Order,
+    OrderItem,
+    PpcCampaign,
+    PpcDailyMetric,
+    PriceSnapshot,
+    Product,
+)
+from app.services.alerts import resolve_cleared, upsert_alert
+from app.services.inventory import compute_replenishment
+
+ORDER_BACKFILL_DAYS = 60     # first sync
+ORDER_LOOKBACK_DAYS = 3      # later syncs re-read recent orders to pick up status changes
+PPC_LOOKBACK_DAYS = 30
+PPC_HIGH_ACOS_PCT = 40.0
+PPC_HIGH_ACOS_MIN_SPEND = 50.0
+
+
+def sync_catalog(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    items = ctx.clients.sp_api().list_catalog()
+    existing = {p.sku: p for p in s.scalars(select(Product))}
+    created = 0
+    for it in items:
+        p = existing.get(it.sku)
+        if p is None:
+            p = Product(sku=it.sku, data_source=ds)
+            s.add(p)
+            created += 1
+        p.asin, p.title, p.brand, p.parent_sku = it.asin, it.title, it.brand, it.parent_sku
+        p.is_parent, p.variation_theme, p.size = it.is_parent, it.variation_theme, it.size
+        p.status, p.listing_issues, p.current_price = it.status, it.listing_issues, it.price
+        p.min_price, p.max_price, p.unit_cost = it.min_price, it.max_price, it.unit_cost
+        p.fba_fee, p.referral_fee_pct = it.fba_fee, it.referral_fee_pct
+
+    active: set[str] = set()
+    for it in items:
+        if it.status == "suppressed" or it.listing_issues > 0:
+            key = f"listing:{it.sku}"
+            active.add(key)
+            upsert_alert(
+                s, dedupe_key=key, category="listing",
+                severity="critical" if it.status == "suppressed" else "warning",
+                title=f"Listing {it.sku} is {it.status}",
+                message=f"{it.listing_issues} listing issue(s) reported for {it.sku}.",
+                entity_type="product", entity_id=it.sku, data_source=ds)
+    resolved = resolve_cleared(s, key_prefix="listing:", active_keys=active)
+    return {"items": len(items), "created": created, "updated": len(items) - created,
+            "listing_alerts": len(active), "resolved_alerts": resolved}
+
+
+def sync_orders(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    now = utcnow()
+    latest = s.scalar(select(func.max(Order.purchase_date)))
+    since = (now - timedelta(days=ORDER_BACKFILL_DAYS) if latest is None
+             else latest - timedelta(days=ORDER_LOOKBACK_DAYS))
+    dtos = ctx.clients.sp_api().list_orders(since, now)
+    # Bulk statements instead of per-row ORM objects: order volumes can be large.
+    existing = {r.amazon_order_id: r for r in s.execute(
+        select(Order.id, Order.amazon_order_id, Order.status, Order.order_total)
+        .where(Order.purchase_date >= since - timedelta(days=1)))}
+    new_orders: dict[str, dict] = {}
+    new_items: dict[str, list] = {}
+    updates: list[dict] = []
+    for d in dtos:
+        e = existing.get(d.amazon_order_id)
+        if e is None:
+            new_orders[d.amazon_order_id] = dict(
+                amazon_order_id=d.amazon_order_id, purchase_date=d.purchase_date,
+                status=d.status, fulfillment_channel=d.fulfillment_channel,
+                order_total=d.order_total, currency=d.currency, ship_state=d.ship_state,
+                data_source=ds, synced_at=now)
+            new_items[d.amazon_order_id] = d.items
+        elif e.status != d.status or e.order_total != d.order_total:
+            updates.append({"id": e.id, "status": d.status, "order_total": d.order_total,
+                            "synced_at": now})
+    if new_orders:
+        ids = s.execute(insert(Order).returning(Order.id, Order.amazon_order_id,
+                                                sort_by_parameter_order=True),
+                        list(new_orders.values())).all()
+        s.execute(insert(OrderItem), [
+            {"order_id": oid, "sku": i.sku, "quantity": i.quantity, "item_price": i.item_price}
+            for oid, aid in ids for i in new_items[aid]])
+    if updates:
+        s.execute(update(Order), updates)
+    return {"window_start": since.isoformat(), "fetched": len(dtos), "created": len(new_orders),
+            "updated": len(updates)}
+
+
+def sync_inventory(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    now = utcnow()
+    rows = ctx.clients.sp_api().get_inventory()
+    for r in rows:
+        s.add(InventorySnapshot(sku=r.sku, captured_at=now, fulfillable=r.fulfillable,
+                                inbound=r.inbound, reserved=r.reserved,
+                                unfulfillable=r.unfulfillable, data_source=ds))
+    s.flush()
+    severity_for = {"out_of_stock": "critical", "critical": "critical", "low": "warning",
+                    "overstock": "info"}
+    active: set[str] = set()
+    for rec in compute_replenishment(s, ctx.settings, now):
+        sev = severity_for.get(rec.status)
+        if sev is None:
+            continue
+        key = f"inventory:{rec.sku}"
+        active.add(key)
+        cover = "0" if rec.status == "out_of_stock" else f"{rec.days_of_cover}"
+        msg = (f"{rec.fulfillable} fulfillable, {rec.inbound} inbound, ~{rec.daily_velocity}/day "
+               f"-> {cover} days of cover.")
+        if rec.recommended_order_qty:
+            msg += f" Recommended replenishment: {rec.recommended_order_qty} units."
+        upsert_alert(s, dedupe_key=key, category="inventory", severity=sev,
+                     title=f"{rec.sku}: {rec.status.replace('_', ' ')}", message=msg,
+                     entity_type="product", entity_id=rec.sku, data_source=ds)
+    resolved = resolve_cleared(s, key_prefix="inventory:", active_keys=active)
+    return {"skus": len(rows), "alerts": len(active), "resolved_alerts": resolved}
+
+
+def sync_pricing(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    now = utcnow()
+    skus = list(s.scalars(select(Product.sku).where(Product.is_parent.is_(False))))
+    quotes = ctx.clients.sp_api().get_pricing(skus)
+    active: set[str] = set()
+    for q in quotes:
+        s.add(PriceSnapshot(sku=q.sku, captured_at=now, our_price=q.our_price,
+                            buy_box_price=q.buy_box_price,
+                            lowest_competitor_price=q.lowest_competitor_price,
+                            has_buy_box=q.has_buy_box, offer_count=q.offer_count, data_source=ds))
+        if not q.has_buy_box:
+            key = f"pricing:buybox:{q.sku}"
+            active.add(key)
+            upsert_alert(s, dedupe_key=key, category="pricing", severity="warning",
+                         title=f"{q.sku}: Buy Box not held",
+                         message=f"Our price ${q.our_price:.2f} vs Buy Box ${q.buy_box_price:.2f} "
+                                 f"({q.offer_count} offers). Review only - no price was changed.",
+                         entity_type="product", entity_id=q.sku, data_source=ds)
+    resolved = resolve_cleared(s, key_prefix="pricing:buybox:", active_keys=active)
+    return {"quotes": len(quotes), "buy_box_lost": len(active), "resolved_alerts": resolved}
+
+
+def check_account_health(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    h = ctx.clients.sp_api().get_account_health()
+    if h.account_health_rating < 200 or h.order_defect_rate >= 0.01:
+        status = "critical"
+    elif h.account_health_rating < 250 or h.order_defect_rate >= 0.0075:
+        status = "at_risk"
+    else:
+        status = "healthy"
+    s.add(AccountHealthSnapshot(captured_at=utcnow(), status=status, data_source=ds,
+                                **asdict(h)))
+    checks = [
+        ("rating", status != "healthy", "critical" if status == "critical" else "warning",
+         "Account health is " + status,
+         f"Account Health Rating {h.account_health_rating}, ODR {h.order_defect_rate:.2%}."),
+        ("policy", h.policy_violations > 0, "warning", "Policy violations reported",
+         f"{h.policy_violations} policy violation(s) need review."),
+        ("ip", h.ip_complaints > 0, "critical", "IP complaints reported",
+         f"{h.ip_complaints} intellectual-property complaint(s)."),
+        ("suppressed", h.listing_suppressions > 0, "warning", "Suppressed listings",
+         f"{h.listing_suppressions} listing(s) suppressed."),
+    ]
+    active: set[str] = set()
+    for code, triggered, sev, title, msg in checks:
+        if triggered:
+            key = f"account_health:{code}"
+            active.add(key)
+            upsert_alert(s, dedupe_key=key, category="account_health", severity=sev,
+                         title=title, message=msg, data_source=ds)
+    resolve_cleared(s, key_prefix="account_health:", active_keys=active)
+    return {"status": status, "rating": h.account_health_rating, "alerts": len(active)}
+
+
+def sync_ppc(ctx: JobContext) -> dict:
+    s, ds = ctx.session, ctx.settings.data_source
+    api = ctx.clients.ads_api()
+    campaigns = api.list_campaigns()
+    existing = {c.campaign_id: c for c in s.scalars(select(PpcCampaign))}
+    for c in campaigns:
+        row = existing.get(c.campaign_id) or PpcCampaign(campaign_id=c.campaign_id, data_source=ds)
+        if c.campaign_id not in existing:
+            s.add(row)
+        row.name, row.campaign_type, row.targeting_type = c.name, c.campaign_type, c.targeting_type
+        row.state, row.daily_budget = c.state, c.daily_budget
+
+    today = utcnow().date()
+    start = today - timedelta(days=PPC_LOOKBACK_DAYS)
+    metrics = api.get_campaign_metrics(start, today)
+    have = {(m.campaign_id, m.date): m for m in s.scalars(
+        select(PpcDailyMetric).where(PpcDailyMetric.date >= start))}
+    totals: dict[str, list[float]] = {}
+    for m in metrics:
+        row = have.get((m.campaign_id, m.date))
+        if row is None:
+            row = PpcDailyMetric(campaign_id=m.campaign_id, date=m.date, data_source=ds)
+            s.add(row)
+        row.impressions, row.clicks, row.spend = m.impressions, m.clicks, m.spend
+        row.sales, row.orders = m.sales, m.orders
+        t = totals.setdefault(m.campaign_id, [0.0, 0.0])
+        t[0] += m.spend
+        t[1] += m.sales
+
+    active: set[str] = set()
+    names = {c.campaign_id: c.name for c in campaigns}
+    for cid, (spend, sales) in totals.items():
+        acos = spend / sales * 100 if sales else None
+        if spend >= PPC_HIGH_ACOS_MIN_SPEND and (acos is None or acos > PPC_HIGH_ACOS_PCT):
+            key = f"ppc:high_acos:{cid}"
+            active.add(key)
+            upsert_alert(s, dedupe_key=key, category="ppc", severity="warning",
+                         title=f"High ACoS: {names.get(cid, cid)}",
+                         message=(f"{PPC_LOOKBACK_DAYS}-day spend ${spend:.2f}, sales ${sales:.2f}, "
+                                  f"ACoS {'n/a' if acos is None else f'{acos:.1f}%'}. "
+                                  "Analysis only - no campaign was changed."),
+                         entity_type="campaign", entity_id=cid, data_source=ds)
+    resolved = resolve_cleared(s, key_prefix="ppc:high_acos:", active_keys=active)
+    return {"campaigns": len(campaigns), "metric_rows": len(metrics),
+            "high_acos_alerts": len(active), "resolved_alerts": resolved}
+
+
+JOBS: dict[str, JobDefinition] = {
+    j.name: j
+    for j in [
+        JobDefinition("sync_catalog", "Pull listings + variations, flag listing issues",
+                      sync_catalog, interval_minutes=360),
+        JobDefinition("sync_orders", "Pull new/updated orders", sync_orders, interval_minutes=30),
+        JobDefinition("sync_inventory", "Snapshot FBA inventory, replenishment alerts",
+                      sync_inventory, interval_minutes=60),
+        JobDefinition("sync_pricing", "Snapshot prices + Buy Box status", sync_pricing,
+                      interval_minutes=60),
+        JobDefinition("check_account_health", "Snapshot account health metrics",
+                      check_account_health, interval_minutes=360),
+        JobDefinition("sync_ppc", "Pull campaigns + daily metrics, ACoS alerts", sync_ppc,
+                      interval_minutes=360),
+    ]
+}
+
+# Order matters: catalog before inventory/pricing, orders before inventory (velocity).
+SEED_ORDER = ["sync_catalog", "sync_orders", "sync_inventory", "sync_pricing",
+              "check_account_health", "sync_ppc"]

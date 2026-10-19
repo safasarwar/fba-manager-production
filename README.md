@@ -1,0 +1,73 @@
+# Amazon FBA AI Management System
+
+Management system for a US Amazon FBA seller account: listings and size variations, account health, orders, FBA inventory and replenishment, pricing, PPC, alerts, and scheduled automation with audit history.
+
+> **Current state: Phase 1 (foundation + mock demo).** All data is **fictional mock data** generated locally. No Amazon account is connected. Live integrations are stubs that refuse to run, so they never return placeholder data. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, phases, dependencies and risks.
+
+```
+backend/    FastAPI + SQLAlchemy API, jobs, scheduler, CLI, tests
+dashboard/  React + Vite + TypeScript web dashboard
+docs/       Architecture and roadmap
+```
+
+## Prerequisites
+
+* Python 3.11+ (developed on 3.14, launched with `py` on Windows)
+* Node.js 20+ (developed on 24)
+* At least 8 GB of RAM recommended. The Vite build fails when the machine is out of memory.
+
+## 1. Backend
+
+```powershell
+cd backend
+py -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+copy .env.example .env          # optional: the defaults already mean mock mode
+.venv\Scripts\python -m pytest  # run the test suite
+.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
+```
+
+On first start in mock mode, the empty database `backend/data/fba_mock.db` is seeded automatically: about 60 days of orders, 17 SKUs in 5 product families, and 6 campaigns. Open http://127.0.0.1:8000/docs for the interactive API docs.
+
+(macOS/Linux: `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`, then use `.venv/bin/python`.)
+
+## 2. Dashboard
+
+In a second terminal:
+
+```powershell
+cd dashboard
+npm install
+npm run dev        # http://localhost:5173 (proxies /api to http://127.0.0.1:8000)
+```
+
+To point the dashboard at another backend, set `FBA_API_URL` before starting it. Use `npm run build` to produce `dashboard/dist/`. The backend serves that folder at http://127.0.0.1:8000/ whenever it exists, so a single process can run both.
+
+## 3. CLI and scheduling
+
+Run these from `backend/` with the venv's Python:
+
+| Command | What it does |
+|---|---|
+| `python -m app.cli status` | Mode, non-secret config, recent runs |
+| `python -m app.cli list-jobs` | Registered jobs and their intervals |
+| `python -m app.cli seed-demo` | Runs every sync against the mock clients. Refuses in live mode. |
+| `python -m app.cli run-job sync_orders [--key K]` | Runs one job now. Exit code 1 if it failed. |
+| `python -m app.cli run-due` | One scheduler pass, meant for Windows Task Scheduler or cron |
+| `python -m app.cli scheduler` | Runs the interval scheduler in the foreground |
+
+Claude Code routines run in the cloud and **cannot reach this machine or its local database**. Use them for AI review tasks once the API is deployed, and don't use them as the operational scheduler. Details are in the architecture doc.
+
+## Safety model
+
+* `APP_MODE=mock` (default) or `live`. Each mode uses its own database file, and each database is pinned to the mode that created it. Live mode never falls back to mock data.
+* A live write needs all three of `LIVE_MUTATIONS_ENABLED=true`, `LIVE_MUTATIONS_ACK=I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT` and the scope (`pricing`, `ppc`, `listings`, `inventory`) listed in `LIVE_MUTATION_SCOPES`.
+* Price changes default to `dry_run=true`. Each request is checked against the floor and ceiling, the maximum % change and the margin, and every request is audited, including rejected and blocked ones. A change only counts as "applied" when the integration confirms it.
+* Jobs get a DB lock (one run at a time), idempotency keys, transient-only retries with backoff, and a persistent run history. A failure raises an alert and a notification (log plus an optional webhook).
+* Credentials come from environment variables only. `.env` is git-ignored, and secrets are never logged or returned by the API.
+
+## Going live (later phases, not yet possible)
+
+1. The client provides SP-API app credentials, a seller refresh token, and Ads API access. Put them in `backend/.env` only.
+2. Implement and test the Phase 2 read integrations in `backend/app/integrations/*/live.py`.
+3. Run with `APP_MODE=live`. Mutations stay blocked until they're explicitly armed for one scope at a time, after the read-back verification for that scope has been built and tested.
