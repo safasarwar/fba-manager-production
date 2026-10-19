@@ -31,6 +31,18 @@ On first start in mock mode, the empty database `backend/data/fba_mock.db` is se
 
 (macOS/Linux: `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`, then use `.venv/bin/python`.)
 
+### Create user accounts (first time)
+
+There are no default accounts. From `backend\`, create one for yourself and, if needed, a read-only one for the client. You'll be prompted for the password, which isn't echoed: at least 12 characters, not containing the username.
+
+```powershell
+.venv\Scripts\python -m app.cli create-user <your-name> --role admin
+.venv\Scripts\python -m app.cli create-user <client-name> --role viewer
+.venv\Scripts\python -m app.cli list-users
+```
+
+Other commands: `set-password`, `set-role`, `deactivate`, `activate`, and `unlock` (clears a login lockout). Role and password changes sign that user out everywhere. Details are in [docs/AUTH_PROPOSAL.md](docs/AUTH_PROPOSAL.md).
+
 ## 2. Dashboard
 
 In a second terminal:
@@ -66,6 +78,7 @@ Claude Code routines run in the cloud and **cannot reach this machine or its loc
 * A live write needs all three of `LIVE_MUTATIONS_ENABLED=true`, `LIVE_MUTATIONS_ACK=I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT` and the scope (`pricing`, `ppc`, `listings`, `inventory`) listed in `LIVE_MUTATION_SCOPES`.
 * Price changes default to `dry_run=true`. Each request is checked against the floor and ceiling, the maximum % change and the margin, and every request is audited, including rejected and blocked ones. A change only counts as "applied" when the integration confirms it.
 * Jobs get a DB lock (one run at a time), idempotency keys, transient-only retries with backoff, and a persistent run history. A failure raises an alert and a notification (log plus an optional webhook).
+* Every API route except `/api/health` requires a login. Roles (viewer / operator / admin) are enforced by the backend. Sessions expire after 30 minutes idle or 8 hours, and every state-changing request needs the `X-FBA-Request` CSRF header. Live account changes also require two-factor authentication, which isn't built yet, so they're impossible.
 * Credentials come from environment variables only. `.env` is git-ignored, and secrets are never logged or returned by the API.
 
 ## Going live (later phases, not yet possible)

@@ -1,6 +1,11 @@
-# Proposal: minimal secure login (not implemented yet)
+# Authentication design
 
-Status: **proposal for review.** No code has been written.
+Status: **implemented** (commits `10fdb14`, `58390cc`), except two-factor authentication, which is planned below. What differs from the original proposal:
+
+* The audit log is **admin-only**, so viewers (the client) don't see login failures or IP addresses.
+* The per-IP login limit is 4× the per-username limit, because everyone shares `127.0.0.1` locally.
+* The session cookie uses `Path=/`, and the `__Host-` prefix when Secure (production), instead of `Path=/api`.
+* Live account mutations additionally require an **admin session that passed 2FA**. 2FA doesn't exist yet, so live mutations are impossible.
 
 ## Why
 
@@ -52,7 +57,23 @@ In live mode (later), applying any account change also needs the admin to have *
 * Lockout after 5 failures; generic error text; expired and revoked sessions rejected.
 * The audit actor equals the logged-in username.
 
-## Decisions needed from you
+## Two-factor authentication: the path before any live account change
+
+Live mutations are blocked today by `app.safety.check_live_actor`: they need `role == "admin"` **and** `mfa_verified` on the session, and no session can have it yet. To unlock them deliberately:
+
+1. Add TOTP (RFC 6238, e.g. the `pyotp` package). An encrypted `totp_secret` column on `users`, with the encryption key in a secrets manager rather than in `.env` or Git.
+2. Enrolment from the CLI or an authenticated page: show a QR code once, confirm one code, set `mfa_enrolled_at`, and issue one-time recovery codes (stored hashed).
+3. Login becomes password → TOTP code. Only then does the session get `mfa_verified=True`. Add a `mfa_verified_at` column to `user_sessions`.
+4. Step-up: a live mutation needs `mfa_verified_at` within the last 5 minutes, otherwise the UI asks for a fresh code.
+5. Require enrolment for every admin before setting `LIVE_MUTATIONS_ENABLED`. Tests: wrong or reused code rejected, codes throttled like passwords, recovery codes work once.
+
+## Decisions made (Oct 2026)
+
+* Initial roles: the owner is **admin**, the client is **viewer**. Operator exists but isn't granted by default.
+* 2FA is required before any live account mutation (path above).
+* Local-only during development; the `ENVIRONMENT=production` settings are ready for hosted HTTPS.
+
+## Original open questions (answered above)
 
 1. Who will log in at first (just you, or the client too), and which roles?
 2. Should TOTP two-factor be part of this step, or deferred until before live changes?
