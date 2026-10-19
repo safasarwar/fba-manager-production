@@ -3,43 +3,52 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db import utcnow
-from app.models import AccountHealthSnapshot, Alert, JobRun, Order, PpcCampaign, PpcDailyMetric, Product
+from app.models import (
+    AccountHealthSnapshot,
+    Alert,
+    JobRun,
+    Order,
+    OrderItem,
+    PpcCampaign,
+    PpcDailyMetric,
+    Product,
+)
 from app.services.inventory import compute_replenishment
 
 
 def order_summary(session: Session, days: int, now: datetime | None = None) -> dict:
+    """Daily orders/units/revenue (UTC days), computed with GROUP BY instead of loading orders."""
     now = now or utcnow()
     since = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    orders = session.scalars(select(Order).where(Order.purchase_date >= since)).all()
-    by_day: dict[date, dict] = {}
+    day = func.date(Order.purchase_date)  # stored as naive UTC, so this is the UTC calendar day
+    in_window = Order.purchase_date >= since
+    kept = in_window & (Order.status != "Canceled")
+    per_day = {str(d): (n, rev) for d, n, rev in session.execute(
+        select(day, func.count(), func.coalesce(func.sum(Order.order_total), 0.0))
+        .where(kept).group_by(day))}
+    units = {str(d): int(u) for d, u in session.execute(
+        select(day, func.coalesce(func.sum(OrderItem.quantity), 0))
+        .join(OrderItem, OrderItem.order_id == Order.id).where(kept).group_by(day))}
+    status_counts = dict(session.execute(
+        select(Order.status, func.count()).where(in_window).group_by(Order.status)).all())
+    series = []
     for i in range(days):
-        d = (since + timedelta(days=i)).date()
-        by_day[d] = {"date": d.isoformat(), "orders": 0, "units": 0, "revenue": 0.0}
-    status_counts: dict[str, int] = defaultdict(int)
-    for o in orders:
-        status_counts[o.status] += 1
-        if o.status == "Canceled":
-            continue
-        row = by_day.get(o.purchase_date.date())
-        if row is None:
-            continue
-        row["orders"] += 1
-        row["units"] += sum(i.quantity for i in o.items)
-        row["revenue"] = round(row["revenue"] + o.order_total, 2)
-    series = list(by_day.values())
+        d = (since + timedelta(days=i)).date().isoformat()
+        n, rev = per_day.get(d, (0, 0.0))
+        series.append({"date": d, "orders": n, "units": units.get(d, 0), "revenue": round(rev, 2)})
     return {
         "days": days,
         "orders": sum(r["orders"] for r in series),
         "units": sum(r["units"] for r in series),
         "revenue": round(sum(r["revenue"] for r in series), 2),
-        "status_counts": dict(status_counts),
+        "status_counts": status_counts,
         "daily": series,
     }
 
