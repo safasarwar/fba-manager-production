@@ -48,7 +48,7 @@ const TONES: Record<string, Tone> = {
   low: "warning", warning: "warning", at_risk: "warning", skipped_locked: "warning",
   acknowledged: "neutral", proposed: "neutral", no_change: "neutral", Pending: "neutral", Unshipped: "neutral",
   overstock: "serious", rejected: "serious", unconfirmed: "serious", paused: "neutral",
-  critical: "critical", out_of_stock: "critical", failed: "critical", blocked: "critical",
+  critical: "critical", out_of_stock: "critical", failed: "critical", suspect: "critical", blocked: "critical",
   suppressed: "critical", Canceled: "serious", open: "warning",
 };
 const ICONS: Record<Tone, string> = { good: "✓", warning: "!", serious: "▲", critical: "✕", neutral: "•" };

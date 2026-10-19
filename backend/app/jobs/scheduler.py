@@ -25,7 +25,7 @@ def is_due(session, job: JobDefinition, now: datetime) -> bool:
         return False
     last = session.scalar(
         select(JobRun.started_at)
-        .where(JobRun.job_name == job.name, JobRun.status.in_(("succeeded", "failed")))
+        .where(JobRun.job_name == job.name, JobRun.status.in_(("succeeded", "failed", "suspect")))
         .order_by(JobRun.started_at.desc()).limit(1))
     return last is None or now - last >= timedelta(minutes=job.interval_minutes)
 

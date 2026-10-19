@@ -7,6 +7,8 @@ Guarantees for every call to JobRunner.run():
     `skipped_duplicate` and not executed again.
   * Each attempt runs in its own transaction; a failed attempt is rolled back completely.
   * Only TransientIntegrationError is retried (exponential backoff). Everything else fails fast.
+  * Jobs may raise SuspectDataError when upstream data contradicts what is known (e.g. an empty
+    catalog); that run is rolled back, recorded as `suspect` (never `succeeded`) and alerted.
   * The final status is always persisted; a failure raises an alert and a notification.
 """
 
@@ -27,6 +29,7 @@ from app.config import Settings
 from app.db import utcnow
 from app.integrations.base import TransientIntegrationError
 from app.integrations.factory import ClientFactory
+from app.jobs.sanity import SuspectDataError
 from app.models import JobLock, JobRun
 from app.notifications import Notifier
 from app.services.alerts import resolve_cleared, upsert_alert
@@ -170,6 +173,10 @@ class JobRunner:
                         s.commit()
                         status, error = "succeeded", None
                         break
+                    except SuspectDataError as e:  # suspicious upstream data: never a success
+                        s.rollback()
+                        status, error = "suspect", e
+                        break
                     except TransientIntegrationError as e:
                         s.rollback()
                         error = e
@@ -190,6 +197,8 @@ class JobRunner:
 
         if status == "failed":
             self._on_failure(job, run_id, attempt, error)
+        elif status == "suspect":
+            self._on_suspect(job, run_id, error)
         else:
             self._on_success(job)
         log.info("job=%s run=%d %s after %d attempt(s)", job.name, run_id, status, attempt)
@@ -221,7 +230,22 @@ class JobRunner:
         self.notifier.send(severity=severity, title=title, message=message,
                            data={"job": job.name, "run_id": run_id})
 
+    def _on_suspect(self, job: JobDefinition, run_id: int, error) -> None:
+        title = f"Job '{job.name}' returned suspicious data"
+        message = f"Run #{run_id} stopped without saving anything: {error}"
+        log.error("job=%s run=%d SUSPECT: %s", job.name, run_id, error)
+        with self.sf() as s:
+            upsert_alert(s, dedupe_key=f"automation:job_suspect:{job.name}", category="automation",
+                         severity="critical", title=title, message=message,
+                         entity_type="job", entity_id=job.name,
+                         data_source=self.settings.data_source)
+            s.commit()
+        self.notifier.send(severity="critical", title=title, message=message,
+                           data={"job": job.name, "run_id": run_id})
+
     def _on_success(self, job: JobDefinition) -> None:
         with self.sf() as s:
-            resolve_cleared(s, key_prefix=f"automation:job_failed:{job.name}", active_keys=set())
+            for kind in ("job_failed", "job_suspect"):
+                key = f"automation:{kind}:{job.name}"
+                resolve_cleared(s, key_prefix=key, active_keys=set())
             s.commit()

@@ -222,7 +222,8 @@ def job_runs(s: Session = Depends(get_session), job_name: str | None = None,
 
 @router.post("/jobs/{name}/run")
 def run_job(name: str, c: Container = Depends(get_container)):
-    """Runs synchronously. 200 = succeeded/duplicate, 409 = already running, 502 = failed."""
+    """Runs synchronously. 200 = succeeded/duplicate, 409 = already running,
+    502 = failed or suspect (upstream data rejected, nothing saved)."""
     try:
         r = c.runner.run(name, trigger="api")
     except UnknownJobError:

@@ -126,7 +126,7 @@ def overview(session: Session, settings: Settings) -> dict:
         select(AccountHealthSnapshot).order_by(AccountHealthSnapshot.captured_at.desc()).limit(1))
     failed_jobs_24h = session.scalar(
         select(func.count()).select_from(JobRun).where(
-            JobRun.status == "failed", JobRun.started_at >= utcnow() - timedelta(hours=24)))
+            JobRun.status.in_(("failed", "suspect")), JobRun.started_at >= utcnow() - timedelta(hours=24)))
     inv_status: dict[str, int] = defaultdict(int)
     for r in inv:
         inv_status[r.status] += 1

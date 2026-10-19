@@ -13,6 +13,7 @@ from sqlalchemy import func, insert, select, update
 
 from app.db import utcnow
 from app.jobs.runner import JobContext, JobDefinition
+from app.jobs.sanity import require_nonempty
 from app.models import (
     AccountHealthSnapshot,
     InventorySnapshot,
@@ -37,6 +38,7 @@ def sync_catalog(ctx: JobContext) -> dict:
     s, ds = ctx.session, ctx.settings.data_source
     items = ctx.clients.sp_api().list_catalog()
     existing = {p.sku: p for p in s.scalars(select(Product))}
+    require_nonempty("Catalog", len(items), known=len(existing), live=not ctx.settings.is_mock)
     created = 0
     for it in items:
         p = existing.get(it.sku)
@@ -73,6 +75,9 @@ def sync_orders(ctx: JobContext) -> dict:
     since = (now - timedelta(days=ORDER_BACKFILL_DAYS) if latest is None
              else latest - timedelta(days=ORDER_LOOKBACK_DAYS))
     dtos = ctx.clients.sp_api().list_orders(since, now)
+    # The window overlaps orders we already hold, so an empty answer contradicts known data.
+    known = s.scalar(select(func.count()).select_from(Order).where(Order.purchase_date >= since))
+    require_nonempty("Orders", len(dtos), known=known, live=not ctx.settings.is_mock)
     # Bulk statements instead of per-row ORM objects: order volumes can be large.
     existing = {r.amazon_order_id: r for r in s.execute(
         select(Order.id, Order.amazon_order_id, Order.status, Order.order_total)
@@ -109,6 +114,9 @@ def sync_inventory(ctx: JobContext) -> dict:
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     rows = ctx.clients.sp_api().get_inventory()
+    sellable = s.scalar(select(func.count()).select_from(Product).where(
+        Product.is_parent.is_(False)))
+    require_nonempty("FBA inventory", len(rows), known=sellable, live=not ctx.settings.is_mock)
     for r in rows:
         s.add(InventorySnapshot(sku=r.sku, captured_at=now, fulfillable=r.fulfillable,
                                 inbound=r.inbound, reserved=r.reserved,
@@ -140,6 +148,7 @@ def sync_pricing(ctx: JobContext) -> dict:
     now = utcnow()
     skus = list(s.scalars(select(Product.sku).where(Product.is_parent.is_(False))))
     quotes = ctx.clients.sp_api().get_pricing(skus)
+    require_nonempty("Pricing", len(quotes), known=len(skus), live=False)  # no SKUs -> nothing asked
     active: set[str] = set()
     for q in quotes:
         s.add(PriceSnapshot(sku=q.sku, captured_at=now, our_price=q.our_price,
@@ -196,6 +205,8 @@ def sync_ppc(ctx: JobContext) -> dict:
     api = ctx.clients.ads_api()
     campaigns = api.list_campaigns()
     existing = {c.campaign_id: c for c in s.scalars(select(PpcCampaign))}
+    # A live account may genuinely have no campaigns yet, so only contradictions are suspect.
+    require_nonempty("PPC campaigns", len(campaigns), known=len(existing), live=False)
     for c in campaigns:
         row = existing.get(c.campaign_id) or PpcCampaign(campaign_id=c.campaign_id, data_source=ds)
         if c.campaign_id not in existing:
@@ -206,6 +217,8 @@ def sync_ppc(ctx: JobContext) -> dict:
     today = utcnow().date()
     start = today - timedelta(days=PPC_LOOKBACK_DAYS)
     metrics = api.get_campaign_metrics(start, today)
+    enabled = sum(1 for c in campaigns if c.state == "enabled")
+    require_nonempty("PPC metrics", len(metrics), known=enabled, live=False)
     have = {(m.campaign_id, m.date): m for m in s.scalars(
         select(PpcDailyMetric).where(PpcDailyMetric.date >= start))}
     totals: dict[str, list[float]] = {}

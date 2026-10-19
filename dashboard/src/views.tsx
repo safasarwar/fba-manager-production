@@ -25,7 +25,7 @@ export function OverviewView() {
                  sub={`${inv.out_of_stock ?? 0} out of stock · ${inv.critical ?? 0} critical · ${inv.low ?? 0} low`} />
             <Kpi label="Active alerts" value={o.alerts.active}
                  sub={`${o.alerts.active_by_severity.critical ?? 0} critical · ${o.alerts.active_by_severity.warning ?? 0} warning · ${o.alerts.unacknowledged} unacknowledged`} />
-            <Kpi label="Failed jobs · 24h" value={o.failed_jobs_24h}
+            <Kpi label="Failed or suspect jobs · 24h" value={o.failed_jobs_24h}
                  sub={`${o.active_skus} active SKUs`} />
           </div>
           <div className="grid two">
