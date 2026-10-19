@@ -1,20 +1,42 @@
-import { useState } from "react";
-import { api } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { api, UNAUTHORIZED_EVENT, type Me } from "./api";
 import { useApi, when } from "./components";
+import { Login } from "./Login";
 import {
   AlertsView, AutomationView, InventoryView, OrdersView, OverviewView, PpcView, PricingView, ProductsView,
+  type Can,
 } from "./views";
 
 const TABS = ["Overview", "Products", "Orders", "Inventory", "Pricing", "PPC", "Alerts", "Automation"] as const;
 type Tab = (typeof TABS)[number];
 
 export default function App() {
+  // undefined = still checking the session cookie, null = signed out
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+
+  useEffect(() => {
+    api.me().then(setMe).catch(() => setMe(null));
+    const onUnauthorized = () => setMe(null);
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  if (me === undefined) return <div className="empty">Checking session…</div>;
+  if (me === null) return <Login onLogin={setMe} />;
+  return <Dashboard me={me} onSignedOut={() => setMe(null)} />;
+}
+
+function Dashboard({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   const [tab, setTab] = useState<Tab>("Overview");
   const [refreshKey, setRefreshKey] = useState(0);
   const status = useApi(api.status, [refreshKey]);
   const s = status.data;
   const live = s?.mode === "live";
   const refresh = () => setRefreshKey((k) => k + 1);
+  const can: Can = useCallback((p) => me.permissions.includes(p), [me]);
+  const logout = async () => {
+    try { await api.logout(); } finally { onSignedOut(); }
+  };
 
   return (
     <div className="app">
@@ -24,6 +46,10 @@ export default function App() {
         <span className="spacer" />
         {s && <span className="muted small">Updated {when(s.server_time)} · v{s.version}</span>}
         <button className="btn sm" onClick={refresh}>Refresh</button>
+        <span className="user-chip" title={`Permissions: ${me.permissions.join(", ")}`}>
+          {me.username} · <strong>{me.role}</strong>
+        </span>
+        <button className="btn sm" onClick={logout}>Log out</button>
       </header>
 
       {status.error && (
@@ -61,10 +87,10 @@ export default function App() {
         {tab === "Products" && <ProductsView />}
         {tab === "Orders" && <OrdersView />}
         {tab === "Inventory" && <InventoryView />}
-        {tab === "Pricing" && <PricingView status={s} />}
+        {tab === "Pricing" && <PricingView status={s} can={can} />}
         {tab === "PPC" && <PpcView />}
-        {tab === "Alerts" && <AlertsView onChange={status.reload} />}
-        {tab === "Automation" && <AutomationView onChange={status.reload} />}
+        {tab === "Alerts" && <AlertsView onChange={status.reload} can={can} />}
+        {tab === "Automation" && <AutomationView onChange={status.reload} can={can} />}
       </main>
     </div>
   );

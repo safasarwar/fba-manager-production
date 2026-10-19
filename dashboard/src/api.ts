@@ -78,15 +78,26 @@ export interface PriceChangeResult {
   audit_id: number; is_mock: boolean;
 }
 
+export interface Me {
+  username: string; role: "viewer" | "operator" | "admin"; permissions: string[]; mfa_verified: boolean;
+}
+
+/** Fired on any 401 so the app can return to the login screen. */
+export const UNAUTHORIZED_EVENT = "fba:unauthorized";
+
 export class ApiError extends Error {
   constructor(public status: number, public body: unknown, message: string) { super(message); }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
-    ...init, headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+    credentials: "same-origin", // send the HttpOnly session cookie; JS never sees the token
+    // X-FBA-Request is the CSRF header the backend requires on every state-changing request.
+    headers: { "Content-Type": "application/json", "X-FBA-Request": "1", ...(init?.headers ?? {}) },
   });
   const body = await res.json().catch(() => null);
+  if (res.status === 401 && path !== "/auth/login") window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   if (!res.ok) {
     const detail = body?.detail ?? body?.error_message ?? res.statusText;
     throw new ApiError(res.status, body, typeof detail === "string" ? detail : JSON.stringify(detail));
@@ -95,6 +106,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  me: () => request<Me>("/auth/me"),
+  login: (username: string, password: string) =>
+    request<Me>("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
   status: () => request<Status>("/status"),
   overview: () => request<Overview>("/overview"),
   products: () => request<ProductGroup[]>("/products"),

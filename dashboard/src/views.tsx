@@ -157,7 +157,10 @@ export function InventoryView() {
 
 // --- Pricing ------------------------------------------------------------------------------
 
-export function PricingView({ status }: { status: Status | null }) {
+/** Backend-granted permission check; the server enforces the same rules regardless. */
+export type Can = (permission: string) => boolean;
+
+export function PricingView({ status, can }: { status: Status | null; can: Can }) {
   const st = useApi(api.pricing);
   const [editing, setEditing] = useState<string | null>(null);
   return (
@@ -183,12 +186,14 @@ export function PricingView({ status }: { status: Status | null }) {
                     label={r.has_buy_box ? "Held" : "Lost"} />}</td>
               <td className="num">{r.offer_count ?? "–"}</td><td className="num">{money(r.unit_margin)}</td>
               <td className="num">{pct(r.margin_pct)}</td>
-              <td><button className="btn sm" onClick={() => setEditing(editing === r.sku ? null : r.sku)}>
-                {editing === r.sku ? "Close" : "Change…"}</button></td>
+              <td>{can("pricing:propose") && (
+                <button className="btn sm" onClick={() => setEditing(editing === r.sku ? null : r.sku)}>
+                  {editing === r.sku ? "Close" : "Change…"}</button>)}</td>
             </tr>,
             editing === r.sku && (
               <tr key={`${r.sku}-edit`}><td colSpan={10}>
-                <PriceChangeForm row={r} isMock={status?.mode !== "live"} onApplied={st.reload} />
+                <PriceChangeForm row={r} isMock={status?.mode !== "live"} canApply={can("pricing:apply")}
+                                 onApplied={st.reload} />
               </td></tr>),
           ])}</tbody>
         </table></div>
@@ -197,7 +202,9 @@ export function PricingView({ status }: { status: Status | null }) {
   );
 }
 
-function PriceChangeForm({ row, isMock, onApplied }: { row: PricingRow; isMock: boolean; onApplied: () => void }) {
+function PriceChangeForm({ row, isMock, canApply, onApplied }: {
+  row: PricingRow; isMock: boolean; canApply: boolean; onApplied: () => void;
+}) {
   const [price, setPrice] = useState(String(row.current_price ?? ""));
   const [reason, setReason] = useState("");
   const [dryRun, setDryRun] = useState(true);
@@ -224,7 +231,9 @@ function PriceChangeForm({ row, isMock, onApplied }: { row: PricingRow; isMock: 
         <div className="field"><label htmlFor={`r-${row.sku}`}>Reason (audited)</label>
           <input id={`r-${row.sku}`} type="text" value={reason} placeholder="e.g. match Buy Box"
                  onChange={(e) => setReason(e.target.value)} /></div>
-        <label className="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
+        <label className="check" title={canApply ? undefined : "Only admins can apply price changes"}>
+          <input type="checkbox" checked={dryRun || !canApply} disabled={!canApply}
+                 onChange={(e) => setDryRun(e.target.checked)} />
           Dry run (propose only)</label>
         <button className="btn primary" disabled={busy || reason.trim().length < 3 || !price} onClick={submit}>
           {dryRun ? "Propose" : isMock ? "Apply to mock marketplace" : "Submit to Amazon"}</button>
@@ -289,7 +298,7 @@ export function PpcView() {
 
 // --- Alerts -------------------------------------------------------------------------------
 
-export function AlertsView({ onChange }: { onChange: () => void }) {
+export function AlertsView({ onChange, can }: { onChange: () => void; can: Can }) {
   const st = useApi(api.alerts);
   const [cat, setCat] = useState("all");
   const cats = useMemo(() => ["all", ...new Set((st.data ?? []).map((a) => a.category))], [st.data]);
@@ -315,7 +324,8 @@ export function AlertsView({ onChange }: { onChange: () => void }) {
                 <div className="muted">{a.message}</div>
                 <div className="small muted">{a.category} · last seen {when(a.last_seen_at)} · {a.status}</div>
               </div>
-              {a.status === "open" && <button className="btn sm" onClick={() => ack(a.id)}>Acknowledge</button>}
+              {a.status === "open" && can("alerts:acknowledge") &&
+                <button className="btn sm" onClick={() => ack(a.id)}>Acknowledge</button>}
             </div>))}</div>
         );
       }}</Loadable>
@@ -325,10 +335,9 @@ export function AlertsView({ onChange }: { onChange: () => void }) {
 
 // --- Automation ---------------------------------------------------------------------------
 
-export function AutomationView({ onChange }: { onChange: () => void }) {
+export function AutomationView({ onChange, can }: { onChange: () => void; can: Can }) {
   const jobs = useApi(api.jobs);
   const runs = useApi(api.runs);
-  const audit = useApi(api.audit);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -359,8 +368,8 @@ export function AutomationView({ onChange }: { onChange: () => void }) {
                 <td>{j.interval_minutes ? `${j.interval_minutes} min` : "manual"}</td>
                 <td>{when(j.last_run?.started_at)}</td>
                 <td>{j.last_run ? <Badge status={j.last_run.status} /> : "never"}</td>
-                <td><button className="btn sm" disabled={busy !== null} onClick={() => run(j.name)}>
-                  {busy === j.name ? "Running…" : "Run now"}</button></td>
+                <td>{can("jobs:run") && <button className="btn sm" disabled={busy !== null} onClick={() => run(j.name)}>
+                  {busy === j.name ? "Running…" : "Run now"}</button>}</td>
               </tr>))}</tbody>
           </table></div>
         )}</Loadable>
@@ -384,6 +393,14 @@ export function AutomationView({ onChange }: { onChange: () => void }) {
           </table></div>
         )}</Loadable>
       </div>
+      {can("audit:read") && <AuditLogCard />}
+    </div>
+  );
+}
+
+function AuditLogCard() {
+  const audit = useApi(api.audit);
+  return (
       <div className="card">
         <h2>Audit log</h2>
         <Loadable state={audit}>{(rows) => rows.length === 0
@@ -394,12 +411,13 @@ export function AutomationView({ onChange }: { onChange: () => void }) {
               <tr key={a.id}>
                 <td>{when(a.ts)}</td><td>{a.actor}</td><td>{a.action}</td><td><code>{a.entity_id}</code></td>
                 <td><Badge status={a.outcome} /></td>
-                <td className="mono">{JSON.stringify(a.before?.price ?? "")} → {JSON.stringify(a.after?.price ?? "")}</td>
-                <td className="small muted">{String(a.details?.reason ?? "")}{a.details?.error ? ` · ${String(a.details.error)}` : ""}</td>
+                <td className="mono">{a.before || a.after
+                  ? `${JSON.stringify(a.before ?? "")} → ${JSON.stringify(a.after ?? "")}` : "–"}</td>
+                <td className="small muted">{[a.details?.reason, a.details?.error, a.details?.ip]
+                  .filter(Boolean).map(String).join(" · ")}</td>
               </tr>))}</tbody>
           </table></div>
         )}</Loadable>
       </div>
-    </div>
   );
 }
