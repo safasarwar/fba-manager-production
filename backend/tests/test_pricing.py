@@ -50,6 +50,30 @@ def test_guardrails_reject_and_audit(seeded, price, msg):
     assert audits(seeded)[-1].outcome == "rejected"
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_same_price_is_no_change_not_applied(seeded, dry_run):
+    calls = []
+
+    def factory():
+        calls.append(1)
+        return seeded.clients.sp_api()
+
+    out = change_price(seeded.session_factory, seeded.settings, factory, sku=SKU,
+                       new_price=39.99, reason="same", actor="t", dry_run=dry_run)
+    assert out.outcome == "no_change" and "nothing was sent" in out.message
+    assert calls == []  # the integration is never contacted
+    assert not seeded.settings.mock_state_path.exists()
+    assert audits(seeded)[-1].outcome == "no_change"
+
+
+def test_same_price_in_live_mode_never_reaches_guard_or_amazon(live_container):
+    _live_product(live_container)
+    api = RecordingApi()
+    out = change_price(live_container.session_factory, live_container.settings, lambda: api,
+                       sku=SKU, new_price=39.99, reason="same", actor="t", dry_run=False)
+    assert out.outcome == "no_change" and api.calls == []
+
+
 class RecordingApi:
     is_mock = False
 

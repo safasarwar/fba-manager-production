@@ -1,6 +1,7 @@
 """Pricing views and the guarded price-change workflow.
 
 Every price change request produces exactly one audit row, whatever the outcome:
+  no_change   - requested price equals the current price, nothing sent
   rejected    - failed guardrails (min/max price, max % change)
   proposed    - dry run, nothing sent
   blocked     - refused by the mutation guard, nothing sent
@@ -109,6 +110,12 @@ def change_price(
         if product is None or product.is_parent:
             raise LookupError(f"Sellable SKU {sku} not found")
         old = product.current_price
+
+        if old is not None and round(old, 2) == new_price:
+            aid = audit("no_change", old)
+            return PriceChangeOutcome(sku, "no_change", old, new_price,
+                                      "Price is already set to this value - nothing was sent.",
+                                      aid, is_mock=settings.is_mock)
 
         try:
             validate_price_change(product, new_price, settings)
