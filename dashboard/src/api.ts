@@ -6,10 +6,15 @@ export interface JobRun {
   duration_ms: number | null; error_type: string | null; error_message: string | null;
   result: Record<string, unknown> | null; mode: string;
 }
+/** active = open + acknowledged (listed on the Alerts tab); unacknowledged = open only. */
+export interface AlertCounts {
+  active: number; unacknowledged: number; active_by_severity: Record<string, number>;
+}
 export interface Status {
   version: string; mode: "mock" | "live"; notice: string;
   config: Record<string, unknown> & { live_mutations_armed: boolean; price_max_change_pct: number };
-  counts: { products: number; orders: number; open_alerts: number };
+  counts: { products: number; orders: number };
+  alerts: AlertCounts;
   last_runs: JobRun[]; server_time: string;
 }
 export interface DailySales { date: string; orders: number; units: number; revenue: number }
@@ -19,7 +24,7 @@ export interface Overview {
   tacos_30d: number | null;
   inventory_status: Record<string, number>;
   account_health: { status: string; rating: number; captured_at: string } | null;
-  open_alerts: Record<string, number>;
+  alerts: AlertCounts;
   failed_jobs_24h: number; active_skus: number; daily_sales: DailySales[];
 }
 export interface Product {

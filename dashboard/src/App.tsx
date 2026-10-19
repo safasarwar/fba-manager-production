@@ -28,8 +28,9 @@ export default function App() {
 
       {status.error && (
         <div className="error-box">
-          <strong>Backend unreachable.</strong> {status.error}. Start it with{" "}
-          <code>uvicorn app.main:app --reload</code> in <code>backend/</code>.
+          <strong>Backend status unavailable - data mode unknown.</strong> {status.error}. Do not treat
+          any figures on this page as verified. Start the backend with{" "}
+          <code>uvicorn app.main:app</code> in <code>backend/</code>.
         </div>
       )}
       {s && (
@@ -46,7 +47,11 @@ export default function App() {
         {TABS.map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
             {t}
-            {t === "Alerts" && s && s.counts.open_alerts > 0 && <span className="count">{s.counts.open_alerts}</span>}
+            {t === "Alerts" && s && s.alerts.unacknowledged > 0 && (
+              <span className="count" title={`${s.alerts.unacknowledged} unacknowledged of ${s.alerts.active} active`}>
+                {s.alerts.unacknowledged}
+              </span>
+            )}
           </button>
         ))}
       </nav>

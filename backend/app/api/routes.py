@@ -60,9 +60,8 @@ def status(c: Container = Depends(get_container), s: Session = Depends(get_sessi
         "counts": {
             "products": s.scalar(select(func.count()).select_from(Product)),
             "orders": s.scalar(select(func.count()).select_from(Order)),
-            "open_alerts": s.scalar(
-                select(func.count()).select_from(Alert).where(Alert.status == "open")),
         },
+        "alerts": reporting.alert_counts(s),
         "last_runs": [JobRunOut.model_validate(r) for r in last_runs],
         "server_time": utcnow(),
     }

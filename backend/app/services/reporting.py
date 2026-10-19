@@ -102,15 +102,28 @@ def ppc_summary(session: Session, days: int, now: datetime | None = None) -> dic
             "campaigns": sorted(rows, key=lambda r: -r["spend"])}
 
 
+def alert_counts(session: Session) -> dict:
+    """Active = open + acknowledged (what the Alerts tab lists); unacknowledged = open only."""
+    rows = session.execute(
+        select(Alert.severity, Alert.status, func.count())
+        .where(Alert.status.in_(("open", "acknowledged")))
+        .group_by(Alert.severity, Alert.status)).all()
+    by_severity: dict[str, int] = defaultdict(int)
+    for sev, _status, n in rows:
+        by_severity[sev] += n
+    return {
+        "active": sum(n for *_, n in rows),
+        "unacknowledged": sum(n for _, st, n in rows if st == "open"),
+        "active_by_severity": dict(by_severity),
+    }
+
+
 def overview(session: Session, settings: Settings) -> dict:
     sales = order_summary(session, 30)
     ppc = ppc_summary(session, 30)
     inv = compute_replenishment(session, settings)
     health = session.scalar(
         select(AccountHealthSnapshot).order_by(AccountHealthSnapshot.captured_at.desc()).limit(1))
-    open_alerts = session.execute(
-        select(Alert.severity, func.count()).where(Alert.status == "open").group_by(Alert.severity)
-    ).all()
     failed_jobs_24h = session.scalar(
         select(func.count()).select_from(JobRun).where(
             JobRun.status == "failed", JobRun.started_at >= utcnow() - timedelta(hours=24)))
@@ -127,7 +140,7 @@ def overview(session: Session, settings: Settings) -> dict:
             "status": health.status, "rating": health.account_health_rating,
             "captured_at": health.captured_at,
         } if health else None,
-        "open_alerts": {sev: n for sev, n in open_alerts},
+        "alerts": alert_counts(session),
         "failed_jobs_24h": failed_jobs_24h,
         "active_skus": session.scalar(select(func.count()).select_from(Product).where(
             Product.is_parent.is_(False), Product.status == "active")),

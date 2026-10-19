@@ -23,9 +23,8 @@ export function OverviewView() {
                  sub={o.account_health ? `Rating ${o.account_health.rating}` : "No snapshot yet"} />
             <Kpi label="SKUs needing stock" value={needAction}
                  sub={`${inv.out_of_stock ?? 0} out of stock · ${inv.critical ?? 0} critical · ${inv.low ?? 0} low`} />
-            <Kpi label="Open alerts"
-                 value={Object.values(o.open_alerts).reduce((a, b) => a + b, 0)}
-                 sub={`${o.open_alerts.critical ?? 0} critical · ${o.open_alerts.warning ?? 0} warning`} />
+            <Kpi label="Active alerts" value={o.alerts.active}
+                 sub={`${o.alerts.active_by_severity.critical ?? 0} critical · ${o.alerts.active_by_severity.warning ?? 0} warning · ${o.alerts.unacknowledged} unacknowledged`} />
             <Kpi label="Failed jobs · 24h" value={o.failed_jobs_24h}
                  sub={`${o.active_skus} active SKUs`} />
           </div>
@@ -61,7 +60,8 @@ export function ProductsView() {
   return (
     <div className="card">
       <h2>Listings &amp; size variations</h2>
-      <Loadable state={st}>{(groups) => (
+      <Loadable state={st}>{(groups) => groups.length === 0
+        ? <div className="empty">No listings yet. Run the <code>sync_catalog</code> job on the Automation tab.</div> : (
         <div className="table-wrap"><table>
           <thead><tr><th>SKU</th><th>Title</th><th>Size</th><th>ASIN</th><th>Status</th>
             <th className="num">Issues</th><th className="num">Price</th><th className="num">Floor / ceiling</th></tr></thead>
@@ -168,7 +168,8 @@ export function PricingView({ status }: { status: Status | null }) {
           Max change per request: {status?.config.price_max_change_pct ?? "–"}% · guarded by floor/ceiling and margin checks
         </span>
       </div>
-      <Loadable state={st}>{(rows) => (
+      <Loadable state={st}>{(rows) => rows.length === 0
+        ? <div className="empty">No sellable SKUs yet. Run <code>sync_catalog</code> and <code>sync_pricing</code>.</div> : (
         <div className="table-wrap"><table>
           <thead><tr><th>SKU</th><th>Size</th><th className="num">Our price</th><th className="num">Buy Box</th>
             <th className="num">Lowest comp.</th><th>Buy Box</th><th className="num">Offers</th>
@@ -262,6 +263,7 @@ export function PpcView() {
         <div className="card">
           <div className="card-head"><h2>Campaigns · last {p.days} days</h2><span className="spacer" />
             <span className="muted small">Analytics only - campaign changes come in a later phase.</span></div>
+          {p.campaigns.length === 0 ? <div className="empty">No campaigns yet. Run <code>sync_ppc</code>.</div> : (
           <div className="table-wrap"><table>
             <thead><tr><th>Campaign</th><th>Type</th><th>State</th><th className="num">Budget/day</th>
               <th className="num">Impr.</th><th className="num">Clicks</th><th className="num">CTR</th>
@@ -278,7 +280,7 @@ export function PpcView() {
                 <td className="num">{c.acos != null && c.acos > 40 ? <Badge status="warning" label={pct(c.acos)} /> : pct(c.acos)}</td>
                 <td className="num">{c.roas ?? "–"}</td>
               </tr>))}</tbody>
-          </table></div>
+          </table></div>)}
         </div>
       </>
     )}</Loadable>
@@ -348,7 +350,7 @@ export function AutomationView({ onChange }: { onChange: () => void }) {
       {msg && <div className={msg.ok ? "ok-box" : "error-box"}>{msg.text}</div>}
       <div className="card">
         <h2>Scheduled jobs</h2>
-        <Loadable state={jobs}>{(js) => (
+        <Loadable state={jobs}>{(js) => js.length === 0 ? <div className="empty">No jobs registered.</div> : (
           <div className="table-wrap"><table>
             <thead><tr><th>Job</th><th>Every</th><th>Last run</th><th>Result</th><th></th></tr></thead>
             <tbody>{js.map((j) => (
@@ -365,7 +367,7 @@ export function AutomationView({ onChange }: { onChange: () => void }) {
       </div>
       <div className="card">
         <h2>Run history</h2>
-        <Loadable state={runs}>{(rs) => (
+        <Loadable state={runs}>{(rs) => rs.length === 0 ? <div className="empty">No job runs recorded yet.</div> : (
           <div className="table-wrap"><table>
             <thead><tr><th>#</th><th>Job</th><th>Trigger</th><th>Started</th><th>Status</th>
               <th className="num">Attempts</th><th className="num">Duration</th><th>Detail</th></tr></thead>

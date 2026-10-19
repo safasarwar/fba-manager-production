@@ -108,7 +108,9 @@ export function DailyRevenueChart({ data }: { data: DailySales[] }) {
           {asTable ? "Show chart" : "Show table"}
         </button>
       </div>
-      {asTable ? (
+      {data.every((d) => d.orders === 0) ? (
+        <div className="empty">No sales recorded in this period.</div>
+      ) : asTable ? (
         <div className="table-wrap">
           <table>
             <thead><tr><th>Date</th><th className="num">Orders</th><th className="num">Units</th><th className="num">Revenue</th></tr></thead>

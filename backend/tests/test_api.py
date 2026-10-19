@@ -46,6 +46,25 @@ def test_alert_acknowledge(client):
     assert client.post("/api/alerts/999999/acknowledge").status_code == 404
 
 
+def test_alert_counts_are_consistent_across_endpoints(client):
+    def counts():
+        return (client.get("/api/status").json()["alerts"],
+                client.get("/api/overview").json()["alerts"],
+                len(client.get("/api/alerts").json()))
+
+    status, overview, listed = counts()
+    assert status == overview
+    assert status["active"] == listed == sum(status["active_by_severity"].values())
+    assert status["unacknowledged"] == status["active"]  # nothing acknowledged yet
+
+    open_id = next(a["id"] for a in client.get("/api/alerts").json() if a["status"] == "open")
+    client.post(f"/api/alerts/{open_id}/acknowledge")
+    after, after_overview, listed_after = counts()
+    assert after == after_overview
+    assert after["active"] == status["active"] == listed_after  # still shown on Alerts tab
+    assert after["unacknowledged"] == status["unacknowledged"] - 1
+
+
 def test_jobs_endpoints(client):
     jobs = client.get("/api/jobs").json()
     assert {j["name"] for j in jobs} >= {"sync_orders", "sync_ppc"}
