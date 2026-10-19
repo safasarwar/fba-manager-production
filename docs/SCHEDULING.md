@@ -1,0 +1,80 @@
+# Running scheduled jobs locally (Windows Task Scheduler)
+
+> Nothing here is installed automatically. Register the task only after you've decided to. It
+> runs in **mock mode** and never contacts Amazon.
+
+## How scheduling works
+
+Each job has an interval in `backend/app/jobs/definitions.py`. For example, `sync_orders` runs every 30 minutes and `sync_catalog` every 6 hours. One **scheduler pass** (`python -m app.cli run-due`) runs every job whose interval has passed since its last `succeeded`, `failed` or `suspect` run, then exits.
+
+It's safe to start a pass at any time, including twice at once:
+
+* A job that's already running is skipped (`skipped_locked`), thanks to a database lock.
+* Each pass gets an idempotency key per interval slot, so the same slot never runs twice (`skipped_duplicate`).
+* A failing or suspect job waits a full interval before it's tried again; it isn't retried every few minutes.
+
+`backend/scripts/run_due.cmd` wraps one pass for Task Scheduler. It:
+
+* switches to `backend\` and uses the project's own `.venv` Python,
+* **forces `APP_MODE=mock`**, so switching to live mode has to be a deliberate edit,
+* writes the last pass's output to `backend\logs\run_due_last.txt`, overwriting it each time. History is kept in the rotating `backend\logs\fba.log` and in the `job_runs` table, which the dashboard's Automation tab shows.
+* exits with **0** if every due job succeeded or was skipped, and **1** if any job failed or was suspect. Task Scheduler's "Last Run Result" will show `0x1` in that case.
+
+Test it by hand first. From `backend\`:
+
+```powershell
+scripts\run_due.cmd; echo "exit code: $LASTEXITCODE"
+Get-Content logs\run_due_last.txt
+```
+
+## Recommended task settings
+
+| Setting | Value | Why |
+|---|---|---|
+| Trigger | Every **15 minutes**, indefinitely | Each job's own interval decides what actually runs |
+| Run as | **Your user, "Run only when user is logged on"** | No stored password; the demo runs while you're logged in |
+| Privileges | Normal (not "highest") | Nothing needs admin rights |
+| If the task is already running | **Do not start a new instance** | Adds to the app's own lock |
+| Stop the task if it runs longer than | **30 minutes** | Gets rid of a hung pass; the lock expires after `JOB_LOCK_TTL_SECONDS` (15 min) |
+| Start the task as soon as possible after a missed start | On | Catches up after sleep or reboot |
+| Power | Allow start on battery, don't stop on battery | Optional, for laptops |
+
+Use **either** this task **or** `python -m app.cli scheduler` (the foreground loop), not both. Running both is safe but pointless.
+
+## Registering the task (only when you decide to)
+
+Run in PowerShell as your normal user. Check the path first.
+
+```powershell
+$cmd = "C:\Users\taj\Documents\AI_account_manager\backend\scripts\run_due.cmd"
+$action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmd`""
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+           -RepetitionInterval (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+           -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartWhenAvailable `
+           -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName "FBA Manager run-due (mock)" -TaskPath "\FBA Manager\" `
+  -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+  -Description "Mock-mode scheduler pass for the FBA Manager demo. Never contacts Amazon."
+```
+
+Check, run once, pause, or remove it:
+
+```powershell
+Get-ScheduledTaskInfo -TaskPath "\FBA Manager\" -TaskName "FBA Manager run-due (mock)"
+Start-ScheduledTask   -TaskPath "\FBA Manager\" -TaskName "FBA Manager run-due (mock)"
+Disable-ScheduledTask -TaskPath "\FBA Manager\" -TaskName "FBA Manager run-due (mock)"
+Unregister-ScheduledTask -TaskPath "\FBA Manager\" -TaskName "FBA Manager run-due (mock)" -Confirm:$false
+```
+
+## Before this could run in live mode (not now)
+
+* Live integrations must exist and be tested (Phase 2). Today they refuse to run, so a live task would only produce failed runs and alerts.
+* Change the wrapper's `APP_MODE` deliberately, in its own reviewed commit.
+* A task that runs while nobody is logged on needs a dedicated low-privilege Windows account with a stored password. Decide that alongside deployment (Phase 7).
+* Live account changes stay switched off unless all three live-mutation settings are set, and no scheduled job makes account changes today.
+
+## Claude Code routines
+
+Routines run in Anthropic's cloud. They can't reach this PC, `localhost` or the local SQLite file, so they're not a replacement for this task. Once the API is deployed with authentication, they'd suit review work such as a weekly PPC summary.

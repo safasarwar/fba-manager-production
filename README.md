@@ -56,6 +56,8 @@ Run these from `backend/` with the venv's Python:
 | `python -m app.cli run-due` | One scheduler pass, meant for Windows Task Scheduler or cron |
 | `python -m app.cli scheduler` | Runs the interval scheduler in the foreground |
 
+To run passes automatically on Windows, see [docs/SCHEDULING.md](docs/SCHEDULING.md). It uses `backend\scripts\run_due.cmd`, which forces mock mode. No task is installed for you.
+
 Claude Code routines run in the cloud and **cannot reach this machine or its local database**. Use them for AI review tasks once the API is deployed, and don't use them as the operational scheduler. Details are in the architecture doc.
 
 ## Safety model
