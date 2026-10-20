@@ -10,6 +10,7 @@ Live account mutations need three separate switches (see app/safety.py).
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,12 @@ LIVE_MUTATIONS_ACK_PHRASE = "I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT"
 
 # Domains that can change the seller account. Each must be individually allow-listed in live mode.
 MUTATION_SCOPES = frozenset({"pricing", "ppc", "listings", "inventory"})
+
+
+SP_API_REGIONS = {"na": "https://sellingpartnerapi-na.amazon.com",
+                  "eu": "https://sellingpartnerapi-eu.amazon.com",
+                  "fe": "https://sellingpartnerapi-fe.amazon.com"}
+SP_API_HOST_RE = re.compile(r"^https://(sandbox\.)?sellingpartnerapi-(na|eu|fe)\.amazon\.com/?$")
 
 
 class AppMode(str, Enum):
@@ -99,6 +106,12 @@ class Settings(BaseSettings):
     sp_api_region: str = "na"
     sp_api_marketplace_id: str = "ATVPDKIKX0DER"  # amazon.com (USA)
     sp_api_seller_id: str | None = None
+    # Optional override, e.g. Amazon's sandbox https://sandbox.sellingpartnerapi-na.amazon.com
+    # (sandbox calls are protocol tests only - they say nothing about the real account).
+    sp_api_endpoint: str | None = None
+    sp_api_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    sp_api_max_retries: int = Field(default=4, ge=0, le=8)      # bounded retries per request
+    sp_api_max_wait_seconds: float = Field(default=120.0, ge=0, le=600)  # rate-limit wait budget
 
     # --- Amazon Advertising API (live mode) -------------------------------------------------
     ads_api_client_id: SecretStr | None = None
@@ -120,6 +133,11 @@ class Settings(BaseSettings):
                 raise ValueError("SESSION_COOKIE_SECURE=false is not allowed in production")
             if any(o.startswith("http://") for o in self.cors_origin_list):
                 raise ValueError("CORS_ORIGINS must all be https:// in production")
+        if self.sp_api_region not in SP_API_REGIONS:
+            raise ValueError(f"SP_API_REGION must be one of {sorted(SP_API_REGIONS)}")
+        if self.sp_api_endpoint is not None and not SP_API_HOST_RE.match(self.sp_api_endpoint):
+            raise ValueError("SP_API_ENDPOINT must be an https://[sandbox.]sellingpartnerapi-"
+                             "<na|eu|fe>.amazon.com URL (the access token is sent there)")
         db_name = self.resolved_database_url.rsplit("/", 1)[-1].lower()
         if self.app_mode is AppMode.LIVE and "mock" in db_name:
             raise ValueError("APP_MODE=live must not point DATABASE_URL at a mock database")
@@ -153,6 +171,10 @@ class Settings(BaseSettings):
             and self.live_mutations_enabled
             and self.live_mutations_ack == LIVE_MUTATIONS_ACK_PHRASE
         )
+
+    @property
+    def sp_api_base_url(self) -> str:
+        return (self.sp_api_endpoint or SP_API_REGIONS[self.sp_api_region]).rstrip("/")
 
     @property
     def is_production(self) -> bool:

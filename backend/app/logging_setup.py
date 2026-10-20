@@ -6,6 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 from app.config import Settings
+from app.redaction import RedactingFormatter
 
 _configured = False
 
@@ -15,7 +16,7 @@ def configure_logging(settings: Settings) -> None:
     if _configured:
         return
     settings.log_dir.mkdir(parents=True, exist_ok=True)
-    fmt = logging.Formatter(
+    fmt = RedactingFormatter(  # scrubs tokens/secrets from every line and traceback
         f"%(asctime)s %(levelname)s [{settings.app_mode.value}] %(name)s: %(message)s")
     root = logging.getLogger("fba")
     root.setLevel(settings.log_level.upper())
