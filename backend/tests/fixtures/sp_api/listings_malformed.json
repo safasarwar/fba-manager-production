@@ -1,0 +1,29 @@
+{
+  "_synthetic": "Malformed records mixed with one valid record.",
+  "numberOfResults": 8,
+  "items": [
+    {"summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    {"sku": "SYN-NO-PRODUCT-TYPE",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    {"sku": "SYN-BAD-PRICE",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}],
+     "offers": [{"marketplaceId": "ATVPDKIKX0DER", "offerType": "B2C",
+                 "price": {"currencyCode": "USD", "amount": "twelve"}}]},
+    {"sku": "SYN-NAIVE-DATE",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    {"sku": "SYN-OTHER-MARKETPLACE",
+     "summaries": [{"marketplaceId": "A2EUQ1WTGCTBG2", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    {"sku": "SYN-OK",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    {"sku": "SYN-OK",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                    "createdDate": "2026-01-01T00:00:00Z", "lastUpdatedDate": "2026-01-01T00:00:00Z"}]},
+    "not-an-object"
+  ]
+}

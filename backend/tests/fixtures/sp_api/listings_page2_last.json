@@ -1,0 +1,10 @@
+{
+  "_synthetic": "Last page: no nextToken. One item with only the documented required fields.",
+  "numberOfResults": 9,
+  "pagination": {"previousToken": "SYN-LISTINGS-PAGE-1"},
+  "items": [
+    {"sku": "SYN-MINIMAL",
+     "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": [],
+                    "createdDate": "2026-10-01T00:00:00Z", "lastUpdatedDate": "2026-10-01T00:00:00Z"}]}
+  ]
+}

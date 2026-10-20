@@ -1,0 +1,56 @@
+{
+  "_synthetic": "Hand-written from the documented searchOrders (v2026-01-01) schema; not an Amazon response.",
+  "pagination": {"nextToken": "SYN-ORDERS-PAGE-2"},
+  "lastUpdatedBefore": "2026-10-20T10:00:00Z",
+  "orders": [
+    {
+      "orderId": "999-0000000-0000001",
+      "createdTime": "2026-10-18T14:03:00Z",
+      "lastUpdatedTime": "2026-10-19T09:00:00Z",
+      "salesChannel": {"channelName": "AMAZON", "marketplaceId": "ATVPDKIKX0DER", "marketplaceName": "Amazon.com"},
+      "fulfillment": {"fulfillmentStatus": "SHIPPED", "fulfilledBy": "AMAZON"},
+      "proceeds": {"grandTotal": {"amount": "49.98", "currencyCode": "USD"}},
+      "orderItems": [
+        {"orderItemId": "SYN-ITEM-1", "quantityOrdered": 2,
+         "product": {"asin": "B0SYNTH001", "sellerSku": "SYN-TEE-S", "title": "Synthetic Tee - Small",
+                     "price": {"unitPrice": {"amount": "24.99", "currencyCode": "USD"}}}}
+      ]
+    },
+    {
+      "orderId": "999-0000000-0000002",
+      "createdTime": "2026-10-18T15:00:00Z",
+      "lastUpdatedTime": "2026-10-18T16:00:00Z",
+      "salesChannel": {"channelName": "AMAZON", "marketplaceId": "ATVPDKIKX0DER"},
+      "fulfillment": {"fulfillmentStatus": "CANCELLED", "fulfilledBy": "AMAZON"},
+      "proceeds": {"grandTotal": {"amount": "0.00", "currencyCode": "USD"}},
+      "orderItems": [
+        {"orderItemId": "SYN-ITEM-2", "quantityOrdered": 1,
+         "product": {"sellerSku": "SYN-MUG", "price": {"unitPrice": {"amount": "12.50", "currencyCode": "USD"}}}}
+      ]
+    },
+    {
+      "orderId": "999-0000000-0000003",
+      "createdTime": "2026-10-20T09:40:00Z",
+      "lastUpdatedTime": "2026-10-20T09:41:00Z",
+      "salesChannel": {"channelName": "AMAZON"},
+      "fulfillment": {"fulfillmentStatus": "PENDING"},
+      "orderItems": [
+        {"orderItemId": "SYN-ITEM-3", "quantityOrdered": 1, "product": {"sellerSku": "SYN-TEE-M"}}
+      ]
+    },
+    {
+      "orderId": "999-0000000-0000004",
+      "createdTime": "2026-10-17T11:00:00Z",
+      "lastUpdatedTime": "2026-10-19T12:00:00Z",
+      "salesChannel": {"channelName": "AMAZON", "marketplaceId": "ATVPDKIKX0DER"},
+      "fulfillment": {"fulfillmentStatus": "PARTIALLY_SHIPPED", "fulfilledBy": "MERCHANT"},
+      "proceeds": {"grandTotal": {"amount": "37.49", "currencyCode": "USD"}},
+      "orderItems": [
+        {"orderItemId": "SYN-ITEM-4A", "quantityOrdered": 1,
+         "product": {"sellerSku": "SYN-TEE-S", "price": {"unitPrice": {"amount": "24.99", "currencyCode": "USD"}}}},
+        {"orderItemId": "SYN-ITEM-4B", "quantityOrdered": 1,
+         "product": {"sellerSku": "SYN-MUG", "price": {"unitPrice": {"amount": "12.50", "currencyCode": "USD"}}}}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "_synthetic": "Hand-written from the documented getInventorySummaries (details=true) schema; not an Amazon response.",
+  "pagination": {"nextToken": "SYN-INVENTORY-PAGE-2"},
+  "payload": {
+    "granularity": {"granularityType": "Marketplace", "granularityId": "ATVPDKIKX0DER"},
+    "inventorySummaries": [
+      {
+        "asin": "B0SYNTH001", "fnSku": "X00SYNTH01", "sellerSku": "SYN-TEE-S", "condition": "NewItem",
+        "productName": "Synthetic Tee - Small", "totalQuantity": 165, "lastUpdatedTime": "2026-10-20T06:00:00Z",
+        "inventoryDetails": {
+          "fulfillableQuantity": 120,
+          "inboundWorkingQuantity": 30,
+          "inboundShippedQuantity": 10,
+          "inboundReceivingQuantity": 5,
+          "reservedQuantity": {"totalReservedQuantity": 4, "pendingCustomerOrderQuantity": 3,
+                               "pendingTransshipmentQuantity": 1, "fcProcessingQuantity": 0},
+          "unfulfillableQuantity": {"totalUnfulfillableQuantity": 2, "customerDamagedQuantity": 1,
+                                    "warehouseDamagedQuantity": 1, "defectiveQuantity": 0},
+          "researchingQuantity": {"totalResearchingQuantity": 0, "researchingQuantityBreakdown": []}
+        }
+      },
+      {
+        "asin": "B0SYNTH002", "fnSku": "X00SYNTH02", "sellerSku": "SYN-TEE-M", "condition": "NewItem",
+        "totalQuantity": 0, "lastUpdatedTime": "2026-10-20T06:00:00Z",
+        "inventoryDetails": {"fulfillableQuantity": 0, "inboundWorkingQuantity": 0,
+                             "inboundShippedQuantity": 0, "inboundReceivingQuantity": 0}
+      },
+      {
+        "sellerSku": "SYN-MUG", "lastUpdatedTime": "2026-10-20T06:00:00Z",
+        "inventoryDetails": {"inboundShippedQuantity": 50}
+      }
+    ]
+  }
+}

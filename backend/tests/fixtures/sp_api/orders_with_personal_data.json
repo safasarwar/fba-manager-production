@@ -1,0 +1,21 @@
+{
+  "_synthetic": "Simulates an accidental personal-data exposure. All values are fake and must never be kept.",
+  "orders": [
+    {
+      "orderId": "999-0000000-0000777",
+      "createdTime": "2026-10-18T14:03:00Z",
+      "lastUpdatedTime": "2026-10-19T09:00:00Z",
+      "salesChannel": {"channelName": "AMAZON", "marketplaceId": "ATVPDKIKX0DER"},
+      "fulfillment": {"fulfillmentStatus": "SHIPPED", "fulfilledBy": "AMAZON"},
+      "proceeds": {"grandTotal": {"amount": "24.99", "currencyCode": "USD"}},
+      "buyer": {"buyerName": "SYNTHETIC-PII-BUYER-NAME", "buyerEmail": "synthetic-pii@example.invalid"},
+      "recipient": {"deliveryAddress": {"name": "SYNTHETIC-PII-RECIPIENT", "addressLine1": "SYNTHETIC-PII-STREET",
+                                        "city": "SYNTHETIC-PII-CITY", "stateOrRegion": "SYNTHETIC-PII-STATE",
+                                        "postalCode": "SYNTHETIC-PII-ZIP", "countryCode": "US"}},
+      "orderItems": [
+        {"orderItemId": "SYN-ITEM-777", "quantityOrdered": 1,
+         "product": {"sellerSku": "SYN-TEE-S", "price": {"unitPrice": {"amount": "24.99", "currencyCode": "USD"}}}}
+      ]
+    }
+  ]
+}

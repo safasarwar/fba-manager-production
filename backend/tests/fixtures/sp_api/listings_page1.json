@@ -1,0 +1,90 @@
+{
+  "_synthetic": "Hand-written from the documented searchListingsItems schema; not an Amazon response.",
+  "numberOfResults": 8,
+  "pagination": {"nextToken": "SYN-LISTINGS-PAGE-2"},
+  "items": [
+    {
+      "sku": "SYN-TEE",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "asin": "B0SYNTH000", "productType": "SHIRT",
+                     "status": ["DISCOVERABLE"], "itemName": "Synthetic Tee (parent)",
+                     "createdDate": "2025-01-10T12:00:00Z", "lastUpdatedDate": "2026-09-01T08:00:00Z"}],
+      "relationships": [{"marketplaceId": "ATVPDKIKX0DER", "relationships": [
+        {"type": "VARIATION", "childSkus": ["SYN-TEE-S", "SYN-TEE-M"],
+         "variationTheme": {"attributes": ["size"], "theme": "SIZE"}}]}]
+    },
+    {
+      "sku": "SYN-TEE-S",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "asin": "B0SYNTH001", "productType": "SHIRT",
+                     "conditionType": "new_new", "status": ["BUYABLE", "DISCOVERABLE"],
+                     "fnSku": "X00SYNTH01", "itemName": "Synthetic Tee - Small",
+                     "createdDate": "2025-01-10T12:00:00Z", "lastUpdatedDate": "2026-09-02T08:00:00Z"}],
+      "offers": [{"marketplaceId": "ATVPDKIKX0DER", "offerType": "B2C",
+                  "price": {"currencyCode": "USD", "amount": "24.99"}},
+                 {"marketplaceId": "ATVPDKIKX0DER", "offerType": "B2B",
+                  "price": {"currencyCode": "USD", "amount": "21.00"}}],
+      "issues": [{"code": "90000900", "message": "Synthetic warning", "severity": "WARNING",
+                  "categories": ["INVALID_ATTRIBUTE"], "attributeNames": ["bullet_point"]}],
+      "relationships": [{"marketplaceId": "ATVPDKIKX0DER", "relationships": [
+        {"type": "VARIATION", "parentSkus": ["SYN-TEE"],
+         "variationTheme": {"attributes": ["size"], "theme": "SIZE"}}]}],
+      "attributes": {"size": [{"value": "Small", "language_tag": "en_US",
+                               "marketplace_id": "ATVPDKIKX0DER"}]},
+      "fulfillmentAvailability": [{"fulfillmentChannelCode": "AMAZON_NA"}]
+    },
+    {
+      "sku": "SYN-TEE-M",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "asin": "B0SYNTH002", "productType": "SHIRT",
+                     "status": ["BUYABLE"], "itemName": "Synthetic Tee - Medium",
+                     "createdDate": "2025-01-10T12:00:00Z", "lastUpdatedDate": "2026-09-02T08:00:00Z"}],
+      "offers": [{"marketplaceId": "ATVPDKIKX0DER", "offerType": "B2C",
+                  "price": {"currencyCode": "USD", "amount": "24.99"}}],
+      "relationships": [{"marketplaceId": "ATVPDKIKX0DER", "relationships": [
+        {"type": "VARIATION", "parentSkus": ["SYN-TEE"],
+         "variationTheme": {"attributes": ["size"], "theme": "SIZE"}}]}],
+      "attributes": {"color": [{"value": "Blue"}]}
+    },
+    {
+      "sku": "SYN-MUG",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "asin": "B0SYNTH003", "productType": "DRINKING_CUP",
+                     "status": ["BUYABLE", "DISCOVERABLE"], "itemName": "Synthetic Mug (standalone)",
+                     "createdDate": "2025-02-01T00:00:00Z", "lastUpdatedDate": "2026-08-15T10:30:00+00:00"}],
+      "offers": [{"marketplaceId": "ATVPDKIKX0DER", "offerType": "B2C",
+                  "price": {"currencyCode": "USD", "amount": "12.50"}}],
+      "relationships": [{"marketplaceId": "ATVPDKIKX0DER", "relationships": [
+        {"type": "PACKAGE_HIERARCHY", "childSkus": ["SYN-MUG-6PK"]}]}]
+    },
+    {
+      "sku": "SYN-SUPPRESSED",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "asin": "B0SYNTH004", "productType": "SHIRT",
+                     "status": ["BUYABLE"], "itemName": "Synthetic suppressed listing",
+                     "createdDate": "2025-03-01T00:00:00Z", "lastUpdatedDate": "2026-09-05T00:00:00Z"}],
+      "issues": [{"code": "18027", "message": "Synthetic: missing image", "severity": "ERROR",
+                  "categories": ["MISSING_IMAGE"],
+                  "enforcements": {"actions": [{"action": "LISTING_SUPPRESSED"}],
+                                   "exemption": {"status": "NOT_EXEMPT"}}}]
+    },
+    {
+      "sku": "SYN-EXEMPT",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                     "createdDate": "2025-03-01T00:00:00Z", "lastUpdatedDate": "2026-09-05T00:00:00Z"}],
+      "issues": [{"code": "18027", "message": "Synthetic: exempt", "severity": "ERROR",
+                  "categories": ["MISSING_IMAGE"],
+                  "enforcements": {"actions": [{"action": "LISTING_SUPPRESSED"}],
+                                   "exemption": {"status": "EXEMPT_UNTIL_EXPIRY_DATE",
+                                                 "expiryDate": "2026-12-31T00:00:00Z"}}}]
+    },
+    {
+      "sku": "SYN-NEWSTATUS",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT",
+                     "status": ["SOME_FUTURE_STATUS"],
+                     "createdDate": "2026-09-30T00:00:00Z", "lastUpdatedDate": "2026-09-30T00:00:00Z"}]
+    },
+    {
+      "sku": "SYN-TWO-PARENTS",
+      "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "productType": "SHIRT", "status": ["BUYABLE"],
+                     "createdDate": "2026-09-30T00:00:00Z", "lastUpdatedDate": "2026-09-30T00:00:00Z"}],
+      "relationships": [{"marketplaceId": "ATVPDKIKX0DER", "relationships": [
+        {"type": "VARIATION", "parentSkus": ["SYN-P1", "SYN-P2"]}]}]
+    }
+  ]
+}

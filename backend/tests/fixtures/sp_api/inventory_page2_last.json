@@ -1,0 +1,9 @@
+{
+  "_synthetic": "Last page: no nextToken.",
+  "payload": {
+    "granularity": {"granularityType": "Marketplace", "granularityId": "ATVPDKIKX0DER"},
+    "inventorySummaries": [
+      {"sellerSku": "SYN-MINIMAL", "inventoryDetails": {"fulfillableQuantity": 7}}
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "_synthetic": "Malformed summaries mixed with one valid record.",
+  "payload": {
+    "inventorySummaries": [
+      {"asin": "B0SYNTH009", "inventoryDetails": {"fulfillableQuantity": 1}},
+      {"sellerSku": "SYN-NO-DETAILS", "totalQuantity": 4},
+      {"sellerSku": "SYN-NEGATIVE", "inventoryDetails": {"fulfillableQuantity": -3}},
+      {"sellerSku": "SYN-STRING-QTY", "inventoryDetails": {"fulfillableQuantity": "lots"}},
+      {"sellerSku": "SYN-BAD-NESTED", "inventoryDetails": {"reservedQuantity": {"totalReservedQuantity": -1}}},
+      {"sellerSku": "SYN-OK", "inventoryDetails": {"fulfillableQuantity": 3}},
+      {"sellerSku": "SYN-OK", "inventoryDetails": {"fulfillableQuantity": 9}}
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "_synthetic": "Last page: no pagination.nextToken.",
+  "orders": [
+    {
+      "orderId": "999-0000000-0000005",
+      "createdTime": "2026-10-16T08:00:00Z",
+      "lastUpdatedTime": "2026-10-19T08:00:00Z",
+      "salesChannel": {"channelName": "AMAZON", "marketplaceId": "ATVPDKIKX0DER"},
+      "fulfillment": {"fulfillmentStatus": "UNFULFILLABLE", "fulfilledBy": "AMAZON"},
+      "proceeds": {"grandTotal": {"amount": "12.50", "currencyCode": "USD"}},
+      "orderItems": [{"orderItemId": "SYN-ITEM-5", "quantityOrdered": 1, "product": {"sellerSku": "SYN-MUG"}}]
+    }
+  ]
+}
