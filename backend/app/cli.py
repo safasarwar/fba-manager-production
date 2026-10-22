@@ -14,6 +14,10 @@ User management (passwords are prompted for, never passed as arguments):
   deactivate NAME / activate NAME
   unlock NAME                               clear a login lockout
   list-users
+
+SP-API (read-only; never run without the account owner's approval):
+  sp-api-check [--operation listings|inventory] [--confirm]
+                         without --confirm only prints the plan and sends nothing (exit 9)
 """
 
 from __future__ import annotations
@@ -105,10 +109,17 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("deactivate", "activate", "unlock"):
         sub.add_parser(name).add_argument("name")
     sub.add_parser("list-users")
+    ck = sub.add_parser("sp-api-check")
+    ck.add_argument("--operation", choices=["listings", "inventory"], default="listings")
+    ck.add_argument("--confirm", action="store_true",
+                    help="actually contact Amazon (1 token exchange + 1 read request)")
     args = parser.parse_args(argv)
 
     settings = get_settings()
     configure_logging(settings)
+    if args.cmd == "sp-api-check":  # no database, jobs or mock data involved
+        from app.sp_api_check import run_check
+        return run_check(settings, check=args.operation, confirm=args.confirm)
     c = build_container(settings)
     banner = f"[{settings.app_mode.value.upper()} MODE]"
     print(banner, file=sys.stderr)
