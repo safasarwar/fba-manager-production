@@ -115,8 +115,9 @@ def orders(s: Session = Depends(get_session), limit: int = Query(100, ge=1, le=1
 
 
 @router.get("/orders/summary")
-def orders_summary(s: Session = Depends(get_session), days: int = Query(30, ge=1, le=365)):
-    return reporting.order_summary(s, days)
+def orders_summary(s: Session = Depends(get_session), days: int = Query(30, ge=1, le=365),
+                   c: Container = Depends(get_container)):
+    return reporting.order_summary(s, days, live=not c.settings.is_mock)
 
 
 # --- inventory -----------------------------------------------------------------------------
@@ -252,7 +253,9 @@ def run_job(name: str, c: Container = Depends(get_container),
                  mode=c.settings.data_source, outcome=r.status, entity_type="job",
                  entity_id=name, details={"error": r.error_message} if r.error_message else None,
                  job_run_id=r.id)
-    code = {"succeeded": 200, "skipped_duplicate": 200, "skipped_locked": 409}.get(r.status, 502)
+    # 202 = progress saved, more pages next run (sync incomplete, not a success)
+    code = {"succeeded": 200, "skipped_duplicate": 200, "partial": 202,
+            "skipped_locked": 409}.get(r.status, 502)
     return JSONResponse(status_code=code, content={
         "id": r.id, "job_name": r.job_name, "status": r.status, "attempts": r.attempts,
         "error_type": r.error_type, "error_message": r.error_message, "result": r.result})

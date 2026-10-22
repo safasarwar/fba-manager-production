@@ -6,7 +6,11 @@ Guarantees for every call to JobRunner.run():
   * With an idempotency key, a job that already succeeded for that key is recorded as
     `skipped_duplicate` and not executed again.
   * Each attempt runs in its own transaction; a failed attempt is rolled back completely.
-  * Only TransientIntegrationError is retried (exponential backoff). Everything else fails fast.
+  * Only TransientIntegrationError is retried (exponential backoff), and only when the error
+    allows it (`job_retry`). Errors whose client already retried and waited within its budget
+    (SP-API rate limits, 5xx, LWA outages) fail fast here so retries never multiply.
+  * SyncPaused = progress saved, more to fetch: recorded as `partial`, resumed next run.
+  * Everything else fails fast.
   * Jobs may raise SuspectDataError when upstream data contradicts what is known (e.g. an empty
     catalog); that run is rolled back, recorded as `suspect` (never `succeeded`) and alerted.
   * The final status is always persisted; a failure raises an alert and a notification.
@@ -29,6 +33,7 @@ from app.config import Settings
 from app.db import utcnow
 from app.integrations.base import TransientIntegrationError
 from app.integrations.factory import ClientFactory
+from app.jobs.progress import SyncPaused
 from app.jobs.sanity import SuspectDataError
 from app.models import JobLock, JobRun
 from app.notifications import Notifier
@@ -173,6 +178,11 @@ class JobRunner:
                         s.commit()
                         status, error = "succeeded", None
                         break
+                    except SyncPaused as e:  # earlier pages were committed with their checkpoint
+                        s.rollback()
+                        status, result, error = "partial", e.result, None
+                        log.info("job=%s paused with progress saved: %s", job.name, e)
+                        break
                     except SuspectDataError as e:  # suspicious upstream data: never a success
                         s.rollback()
                         status, error = "suspect", e
@@ -180,6 +190,10 @@ class JobRunner:
                     except TransientIntegrationError as e:
                         s.rollback()
                         error = e
+                        if not getattr(e, "job_retry", True):
+                            log.warning("job=%s transient failure after client-level retries; "
+                                        "not retrying in this run: %s", job.name, e)
+                            break
                         if attempt < self.settings.job_max_attempts:
                             delay = self.settings.job_retry_base_seconds * 2 ** (attempt - 1)
                             log.warning("job=%s attempt %d transient failure (%s); retry in %.1fs",

@@ -22,18 +22,19 @@ class ReplenishmentRow:
     title: str
     size: str | None
     parent_sku: str | None
-    fulfillable: int
-    inbound: int
-    reserved: int
-    unfulfillable: int
+    fulfillable: int | None        # None = not reported (never treated as 0)
+    inbound: int | None            # live: ESTIMATED inbound (shipped + receiving), see basis
+    reserved: int | None
+    unfulfillable: int | None
     units_sold_30d: int
     daily_velocity: float
-    days_of_cover: float | None
+    days_of_cover: float | None    # fulfillable stock only; inbound never counts as stock
     reorder_point: int
-    recommended_order_qty: int
-    status: str  # out_of_stock / critical / low / healthy / overstock / no_sales
+    recommended_order_qty: int | None
+    status: str  # out_of_stock / critical / low / healthy / overstock / no_sales / unknown
     captured_at: datetime
     data_source: str
+    inbound_basis: str = "reported"  # "estimated_shipped_plus_receiving" for live data
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -66,7 +67,9 @@ def latest_inventory(session: Session) -> list[InventorySnapshot]:
     )
 
 
-def classify(fulfillable: int, velocity: float, cover: float | None, s: Settings) -> str:
+def classify(fulfillable: int | None, velocity: float, cover: float | None, s: Settings) -> str:
+    if fulfillable is None:
+        return "unknown"
     if velocity <= 0:
         return "no_sales"
     if fulfillable <= 0:
@@ -93,15 +96,21 @@ def compute_replenishment(
     for snap in latest_inventory(session):
         units = sold.get(snap.sku, 0)
         velocity = units / VELOCITY_WINDOW_DAYS
-        cover = round(snap.fulfillable / velocity, 1) if velocity > 0 else None
+        known = snap.fulfillable is not None
+        cover = round(snap.fulfillable / velocity, 1) if velocity > 0 and known else None
         reorder_point = math.ceil(
             velocity * (settings.inventory_lead_time_days + settings.inventory_safety_days))
-        recommended = max(0, math.ceil(velocity * horizon) - (snap.fulfillable + snap.inbound))
+        # Reorder position = fulfillable + inbound (unknown inbound counts as none). This is the
+        # only place inbound is used; it is never added to fulfillable stock or days of cover.
+        recommended = (max(0, math.ceil(velocity * horizon) - (snap.fulfillable + (snap.inbound or 0)))
+                       if known else None)
         p = products.get(snap.sku)
         rows.append(
             ReplenishmentRow(
-                sku=snap.sku, title=p.title if p else snap.sku, size=p.size if p else None,
+                sku=snap.sku, title=(p.title if p else None) or snap.sku, size=p.size if p else None,
                 parent_sku=p.parent_sku if p else None, fulfillable=snap.fulfillable,
+                inbound_basis=("estimated_shipped_plus_receiving" if snap.data_source == "live"
+                               else "reported"),
                 inbound=snap.inbound, reserved=snap.reserved, unfulfillable=snap.unfulfillable,
                 units_sold_30d=units, daily_velocity=round(velocity, 2), days_of_cover=cover,
                 reorder_point=reorder_point, recommended_order_qty=recommended,

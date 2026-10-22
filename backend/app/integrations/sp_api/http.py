@@ -58,9 +58,13 @@ class SpApiUnexpectedResponse(PermanentIntegrationError):
 class SpApiRateLimited(TransientIntegrationError):
     """Throttled (429) after bounded retries, or the wait would exceed the time budget."""
 
+    job_retry = False
+
 
 class SpApiServerError(TransientIntegrationError):
     """5xx or network failure after bounded retries."""
+
+    job_retry = False
 
 
 # --- operations ----------------------------------------------------------------------------

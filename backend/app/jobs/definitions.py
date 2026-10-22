@@ -25,7 +25,7 @@ from app.models import (
     Product,
 )
 from app.services.alerts import resolve_cleared, upsert_alert
-from app.services.inventory import compute_replenishment
+from app.jobs.inventory_alerts import raise_inventory_alerts
 
 ORDER_BACKFILL_DAYS = 60     # first sync
 ORDER_LOOKBACK_DAYS = 3      # later syncs re-read recent orders to pick up status changes
@@ -34,7 +34,14 @@ PPC_HIGH_ACOS_PCT = 40.0
 PPC_HIGH_ACOS_MIN_SPEND = 50.0
 
 
+def _live(name: str):
+    from app.jobs import live_sp_api  # live-only module; imported lazily
+    return getattr(live_sp_api, name)
+
+
 def sync_catalog(ctx: JobContext) -> dict:
+    if not ctx.settings.is_mock:
+        return _live("live_sync_catalog")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     items = ctx.clients.sp_api().list_catalog()
     existing = {p.sku: p for p in s.scalars(select(Product))}
@@ -69,6 +76,8 @@ def sync_catalog(ctx: JobContext) -> dict:
 
 
 def sync_orders(ctx: JobContext) -> dict:
+    if not ctx.settings.is_mock:
+        return _live("live_sync_orders")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     latest = s.scalar(select(func.max(Order.purchase_date)))
@@ -111,6 +120,8 @@ def sync_orders(ctx: JobContext) -> dict:
 
 
 def sync_inventory(ctx: JobContext) -> dict:
+    if not ctx.settings.is_mock:
+        return _live("live_sync_inventory")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     rows = ctx.clients.sp_api().get_inventory()
@@ -122,25 +133,8 @@ def sync_inventory(ctx: JobContext) -> dict:
                                 inbound=r.inbound, reserved=r.reserved,
                                 unfulfillable=r.unfulfillable, data_source=ds))
     s.flush()
-    severity_for = {"out_of_stock": "critical", "critical": "critical", "low": "warning",
-                    "overstock": "info"}
-    active: set[str] = set()
-    for rec in compute_replenishment(s, ctx.settings, now):
-        sev = severity_for.get(rec.status)
-        if sev is None:
-            continue
-        key = f"inventory:{rec.sku}"
-        active.add(key)
-        cover = "0" if rec.status == "out_of_stock" else f"{rec.days_of_cover}"
-        msg = (f"{rec.fulfillable} fulfillable, {rec.inbound} inbound, ~{rec.daily_velocity}/day "
-               f"-> {cover} days of cover.")
-        if rec.recommended_order_qty:
-            msg += f" Recommended replenishment: {rec.recommended_order_qty} units."
-        upsert_alert(s, dedupe_key=key, category="inventory", severity=sev,
-                     title=f"{rec.sku}: {rec.status.replace('_', ' ')}", message=msg,
-                     entity_type="product", entity_id=rec.sku, data_source=ds)
-    resolved = resolve_cleared(s, key_prefix="inventory:", active_keys=active)
-    return {"skus": len(rows), "alerts": len(active), "resolved_alerts": resolved}
+    alerts, resolved = raise_inventory_alerts(s, ctx.settings, now)
+    return {"skus": len(rows), "alerts": alerts, "resolved_alerts": resolved}
 
 
 def sync_pricing(ctx: JobContext) -> dict:

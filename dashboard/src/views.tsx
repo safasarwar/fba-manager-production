@@ -142,7 +142,10 @@ export function InventoryView() {
             .map((r) => (
               <tr key={r.sku}>
                 <td><code>{r.sku}</code></td><td>{r.size ?? "–"}</td><td><Badge status={r.status} /></td>
-                <td className="num">{num(r.fulfillable)}</td><td className="num">{num(r.inbound)}</td>
+                <td className="num">{num(r.fulfillable)}</td>
+                <td className="num" title={r.inbound_basis === "reported" ? undefined
+                  : "Estimated inbound: shipped + receiving (excludes working shipments). Not sellable stock."}>
+                  {num(r.inbound)}{r.inbound_basis !== "reported" && r.inbound != null ? " (est.)" : ""}</td>
                 <td className="num">{num(r.reserved)}</td><td className="num">{num(r.units_sold_30d)}</td>
                 <td className="num">{r.daily_velocity.toFixed(1)}</td>
                 <td className="num">{r.days_of_cover == null ? "–" : r.days_of_cover.toFixed(0)}</td>

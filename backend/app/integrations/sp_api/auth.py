@@ -31,6 +31,8 @@ class SpApiAuthError(PermanentIntegrationError):
 class LwaUnavailable(TransientIntegrationError):
     """The LWA token service is temporarily unavailable (network error, 5xx, throttling)."""
 
+    job_retry = False  # the SP-API client already retries token refreshes
+
 
 class TokenEndpointOnlyTransport(httpx.BaseTransport):
     """Lets the LWA client talk to exactly one URL with exactly one method."""

@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run-due":
         results = run_due(c.runner)
         _print([_result(r) for r in results])
-        return 0 if all(r.ok or r.status == "skipped_locked" for r in results) else 1
+        return 0 if all(r.ok or r.status in ("skipped_locked", "partial") for r in results) else 1
     if args.cmd == "scheduler":
         run_forever(c.runner, args.tick)
     return 0

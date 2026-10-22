@@ -35,12 +35,12 @@ class Product(Base):
     __tablename__ = "products"
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    asin: Mapped[str] = mapped_column(String(32))
+    asin: Mapped[str | None] = mapped_column(String(32))
     parent_sku: Mapped[str | None] = mapped_column(String(64), index=True)
     is_parent: Mapped[bool] = mapped_column(Boolean, default=False)
     variation_theme: Mapped[str | None] = mapped_column(String(32))
-    title: Mapped[str] = mapped_column(String(500))
-    brand: Mapped[str] = mapped_column(String(120))
+    title: Mapped[str | None] = mapped_column(String(500))
+    brand: Mapped[str | None] = mapped_column(String(120))
     size: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(32), default="active")
     listing_issues: Mapped[int] = mapped_column(Integer, default=0)
@@ -64,9 +64,11 @@ class Order(Base):
     amazon_order_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     purchase_date: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
     status: Mapped[str] = mapped_column(String(32))
-    fulfillment_channel: Mapped[str] = mapped_column(String(8), default="AFN")
-    order_total: Mapped[float] = mapped_column(Float)
-    currency: Mapped[str] = mapped_column(String(3), default="USD")
+    fulfillment_channel: Mapped[str | None] = mapped_column(String(8))
+    # The marketplace's order total (live: proceeds.grandTotal). NOT confirmed as revenue - see
+    # reporting.order_summary. None = Amazon did not report it yet.
+    order_total: Mapped[float | None] = mapped_column(Float)
+    currency: Mapped[str | None] = mapped_column(String(3))
     ship_state: Mapped[str | None] = mapped_column(String(32))
     data_source: Mapped[str] = mapped_column(String(8))
     synced_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
@@ -81,7 +83,7 @@ class OrderItem(Base):
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
     sku: Mapped[str] = mapped_column(String(64), index=True)
     quantity: Mapped[int] = mapped_column(Integer)
-    item_price: Mapped[float] = mapped_column(Float)
+    item_price: Mapped[float | None] = mapped_column(Float)  # line amount; None if unknown
     order: Mapped[Order] = relationship(back_populates="items")
 
 
@@ -93,11 +95,47 @@ class InventorySnapshot(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(64), index=True)
     captured_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
-    fulfillable: Mapped[int] = mapped_column(Integer)
-    inbound: Mapped[int] = mapped_column(Integer)
-    reserved: Mapped[int] = mapped_column(Integer)
-    unfulfillable: Mapped[int] = mapped_column(Integer)
+    fulfillable: Mapped[int | None] = mapped_column(Integer)
+    # Mock: inbound units. Live: ESTIMATED inbound = shipped + receiving (excludes "working");
+    # never part of fulfillable stock. Components are in InventoryDetail.
+    inbound: Mapped[int | None] = mapped_column(Integer)
+    reserved: Mapped[int | None] = mapped_column(Integer)
+    unfulfillable: Mapped[int | None] = mapped_column(Integer)
     data_source: Mapped[str] = mapped_column(String(8))
+
+
+class InventoryDetail(Base):
+    """Live FBA inventory components exactly as reported (None = not reported)."""
+
+    __tablename__ = "inventory_details"
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("inventory_snapshots.id", ondelete="CASCADE"), primary_key=True)
+    inbound_working: Mapped[int | None] = mapped_column(Integer)
+    inbound_shipped: Mapped[int | None] = mapped_column(Integer)
+    inbound_receiving: Mapped[int | None] = mapped_column(Integer)
+    researching: Mapped[int | None] = mapped_column(Integer)
+    total_quantity: Mapped[int | None] = mapped_column(Integer)
+
+
+class SyncState(Base):
+    """Resumable progress for paginated live syncs (one row per sync, e.g. "sp_api:orders").
+
+    The page data and this row are always written in the SAME transaction, so the checkpoint can
+    never move past data that was not saved.
+    """
+
+    __tablename__ = "sync_state"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    watermark: Mapped[datetime | None] = mapped_column(UTCDateTime)      # fully synced up to
+    window_start: Mapped[datetime | None] = mapped_column(UTCDateTime)   # open window, if any
+    window_end: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    window_opened_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    page_token: Mapped[str | None] = mapped_column(Text)                 # never logged
+    token_saved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    pages_done: Mapped[int] = mapped_column(Integer, default=0)
+    records_in_window: Mapped[int] = mapped_column(Integer, default=0)
+    restarts: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
 
 
 class PriceSnapshot(Base):

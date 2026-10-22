@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from app.db import utcnow
 from app.integrations.ads_api.mock import MockAdvertisingApi
 from app.integrations.sp_api.mock import MockSellingPartnerApi
+from app.integrations.sp_api.mapping import MappedPage
 from app.jobs.sanity import SuspectDataError, require_nonempty
 from app.jobs.scheduler import run_due
 from app.main import create_app
@@ -117,9 +118,22 @@ def test_empty_ppc_is_suspect(seeded, empty):
     assert count(seeded, PpcCampaign) == 6
 
 
-def test_first_live_sync_returning_nothing_is_suspect(live_container, tmp_path):
-    base = MockSellingPartnerApi(1, tmp_path / "s.json")
-    live_container.clients.sp_api = lambda: EmptySp(base, {"catalog", "orders", "inventory"})
+class EmptyReader:
+    """Live read path answering like a misconfigured account: valid pages with zero records."""
+
+    def listings_page(self, token):
+        return MappedPage(total_reported=0)
+
+    def orders_page(self, after, before, token):
+        return MappedPage()
+
+    def inventory_page(self, token):
+        return MappedPage()
+
+
+def test_first_live_sync_returning_nothing_is_suspect(live_container):
+    # Live jobs read through the paged, read-only SP-API reader (commit 3), not sp_api().
+    live_container.clients.sp_api_reader = lambda: EmptyReader()
     for job in ("sync_catalog", "sync_orders", "sync_inventory"):
         r = live_container.runner.run(job)
         assert r.status == "suspect" and "first live sync" in r.error_message, job

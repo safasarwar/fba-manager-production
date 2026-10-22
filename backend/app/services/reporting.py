@@ -23,8 +23,17 @@ from app.models import (
 from app.services.inventory import compute_replenishment
 
 
-def order_summary(session: Session, days: int, now: datetime | None = None) -> dict:
-    """Daily orders/units/revenue (UTC days), computed with GROUP BY instead of loading orders."""
+ORDER_TOTAL_NOTE = ("Live order totals are Amazon's proceeds.grandTotal. They are not confirmed "
+                    "as revenue (tax/shipping treatment unverified) and are excluded from "
+                    "financial KPIs.")
+
+
+def order_summary(session: Session, days: int, now: datetime | None = None,
+                  live: bool = False) -> dict:
+    """Daily orders/units/revenue (UTC days), computed with GROUP BY instead of loading orders.
+
+    live=True: "revenue" is None (not confirmed). The reported order totals are returned
+    separately as "order_total" with a note, and orders without a total are counted."""
     now = now or utcnow()
     since = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
     day = func.date(Order.purchase_date)  # stored as naive UTC, so this is the UTC calendar day
@@ -43,6 +52,22 @@ def order_summary(session: Session, days: int, now: datetime | None = None) -> d
         d = (since + timedelta(days=i)).date().isoformat()
         n, rev = per_day.get(d, (0, 0.0))
         series.append({"date": d, "orders": n, "units": units.get(d, 0), "revenue": round(rev, 2)})
+    if live:
+        missing = session.scalar(select(func.count()).select_from(Order).where(
+            kept, Order.order_total.is_(None)))
+        for row in series:
+            row["order_total"], row["revenue"] = row["revenue"], None
+        return {
+            "days": days,
+            "orders": sum(r["orders"] for r in series),
+            "units": sum(r["units"] for r in series),
+            "revenue": None,
+            "order_total": round(sum(r["order_total"] for r in series), 2),
+            "orders_without_total": missing,
+            "order_total_note": ORDER_TOTAL_NOTE,
+            "status_counts": status_counts,
+            "daily": series,
+        }
     return {
         "days": days,
         "orders": sum(r["orders"] for r in series),
@@ -119,7 +144,7 @@ def alert_counts(session: Session) -> dict:
 
 
 def overview(session: Session, settings: Settings) -> dict:
-    sales = order_summary(session, 30)
+    sales = order_summary(session, 30, live=not settings.is_mock)
     ppc = ppc_summary(session, 30)
     inv = compute_replenishment(session, settings)
     health = session.scalar(
@@ -134,7 +159,7 @@ def overview(session: Session, settings: Settings) -> dict:
         "sales_30d": {k: sales[k] for k in ("orders", "units", "revenue")},
         "ppc_30d": {k: ppc["totals"][k] for k in ("spend", "sales", "acos", "roas")},
         "tacos_30d": round(ppc["totals"]["spend"] / sales["revenue"] * 100, 1)
-        if sales["revenue"] else None,
+        if sales["revenue"] else None,  # None in live mode: revenue is not confirmed
         "inventory_status": dict(inv_status),
         "account_health": {
             "status": health.status, "rating": health.account_health_rating,

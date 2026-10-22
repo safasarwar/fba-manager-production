@@ -40,6 +40,18 @@ T = TypeVar("T")
 
 PERSONAL_DATA_KEYS = frozenset({"buyer", "recipient"})
 
+# Phase 2 targets the US store only. Amounts in any other currency are rejected, never converted
+# or assumed to be USD.
+MARKETPLACE_CURRENCY = {"ATVPDKIKX0DER": "USD"}
+
+
+def currency_for(marketplace_id: str) -> str:
+    try:
+        return MARKETPLACE_CURRENCY[marketplace_id]
+    except KeyError:
+        raise ValueError(f"No currency configured for marketplace {marketplace_id}; only the US "
+                         "marketplace is supported in this phase") from None
+
 
 @dataclass(frozen=True)
 class RejectedRecord:
@@ -55,6 +67,7 @@ class MappedPage(Generic[T]):
     warnings: list[str] = field(default_factory=list)
     next_token: str | None = None
     personal_data_discarded: int = 0
+    total_reported: int | None = None  # e.g. listings numberOfResults
 
     @property
     def clean(self) -> bool:
@@ -257,7 +270,7 @@ def _variation_value(attributes: dict | None, name: str, marketplace_id: str) ->
     return None
 
 
-def _map_listing(item: ListingItem, page: MappedPage, marketplace_id: str):
+def _map_listing(item: ListingItem, page: MappedPage, marketplace_id: str, currency: str):
     summary = next((s for s in item.summaries or [] if s.marketplace_id == marketplace_id), None)
     if summary is None:
         return RejectedRecord("listing", item.sku,
@@ -267,6 +280,9 @@ def _map_listing(item: ListingItem, page: MappedPage, marketplace_id: str):
                   if o.marketplace_id == marketplace_id and o.offer_type == "B2C"), None)
     if offer is not None and offer.price.amount < 0:
         return RejectedRecord("listing", item.sku, ("offer price is negative",))
+    if offer is not None and offer.price.currency_code != currency:
+        return RejectedRecord("listing", item.sku, (
+            f"offer currency {offer.price.currency_code[:3]} is not {currency}",))
 
     counts: dict[str, int] = {}
     for issue in item.issues or []:
@@ -310,9 +326,10 @@ def _map_listing(item: ListingItem, page: MappedPage, marketplace_id: str):
 
 def parse_listings_page(body: dict, *, marketplace_id: str) -> MappedPage[ListingRecord]:
     raw = _top_list(body, ("items",), "searchListingsItems")
+    currency = currency_for(marketplace_id)
     page: MappedPage[ListingRecord] = MappedPage(next_token=_next_token(body))
     return _map_page(raw, ListingItem, "sku", "listing",
-                     lambda m, p: _map_listing(m, p, marketplace_id), page)
+                     lambda m, p: _map_listing(m, p, marketplace_id, currency), page)
 
 
 # --- orders --------------------------------------------------------------------------------
@@ -329,7 +346,7 @@ ORDER_STATUS = {  # documented FulfillmentStatus values -> our existing vocabula
 FULFILLED_BY = {"AMAZON": "AFN", "MERCHANT": "MFN"}
 
 
-def _map_order(order: Order, page: MappedPage, marketplace_id: str):
+def _map_order(order: Order, page: MappedPage, marketplace_id: str, currency: str):
     reasons: list[str] = []
     if order.fulfillment is None:
         reasons.append("fulfillment missing (was includedData=FULFILLMENT requested?)")
@@ -352,6 +369,9 @@ def _map_order(order: Order, page: MappedPage, marketplace_id: str):
         if price is not None and price.amount < 0:
             reasons.append(f"orderItems.{i}: negative unit price")
             continue
+        if price is not None and price.currency_code != currency:
+            reasons.append(f"orderItems.{i}: currency {price.currency_code[:3]} is not {currency}")
+            continue
         lines.append(OrderLineRecord(item.order_item_id, item.product.seller_sku,
                                      item.product.asin, item.quantity_ordered,
                                      price.amount if price else None,
@@ -362,6 +382,8 @@ def _map_order(order: Order, page: MappedPage, marketplace_id: str):
     total = order.proceeds.grand_total if order.proceeds else None
     if total is not None and total.amount < 0:
         reasons.append("proceeds.grandTotal is negative")
+    if total is not None and total.currency_code != currency:
+        reasons.append(f"proceeds.grandTotal currency {total.currency_code[:3]} is not {currency}")
     if reasons:
         return RejectedRecord("order", order.order_id, tuple(reasons))
 
@@ -380,9 +402,10 @@ def _map_order(order: Order, page: MappedPage, marketplace_id: str):
 
 def parse_orders_page(body: dict, *, marketplace_id: str) -> MappedPage[OrderRecord]:
     raw = _top_list(body, ("orders",), "searchOrders")
+    currency = currency_for(marketplace_id)
     page: MappedPage[OrderRecord] = MappedPage(next_token=_next_token(body))
     return _map_page(raw, Order, "orderId", "order",
-                     lambda m, p: _map_order(m, p, marketplace_id), page)
+                     lambda m, p: _map_order(m, p, marketplace_id, currency), page)
 
 
 # --- FBA inventory -------------------------------------------------------------------------

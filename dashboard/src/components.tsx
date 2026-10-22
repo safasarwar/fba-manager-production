@@ -89,7 +89,7 @@ export function DailyRevenueChart({ data }: { data: DailySales[] }) {
   }, []);
 
   const height = 220, padL = 52, padB = 24, padT = 8;
-  const max = Math.max(1, ...data.map((d) => d.revenue));
+  const max = Math.max(1, ...data.map((d) => d.revenue ?? 0));
   const step = niceStep(max / 4);
   const top = Math.ceil(max / step) * step;
   const plotW = width - padL, plotH = height - padB - padT;
@@ -110,6 +110,9 @@ export function DailyRevenueChart({ data }: { data: DailySales[] }) {
       </div>
       {data.every((d) => d.orders === 0) ? (
         <div className="empty">No sales recorded in this period.</div>
+      ) : data.every((d) => d.revenue == null) ? (
+        <div className="empty">Revenue isn't shown for live data yet: Amazon order totals are not
+          confirmed as revenue (tax/shipping treatment unverified).</div>
       ) : asTable ? (
         <div className="table-wrap">
           <table>
@@ -138,7 +141,7 @@ export function DailyRevenueChart({ data }: { data: DailySales[] }) {
               ))}
             </g>
             {data.map((d, i) => {
-              const x = padL + i * slot + 1, h = Math.max(0, y(0) - y(d.revenue));
+              const x = padL + i * slot + 1, h = Math.max(0, y(0) - y(d.revenue ?? 0));
               return (
                 <g key={d.date}>
                   <rect className="hit" x={padL + i * slot} y={padT} width={slot} height={plotH}
@@ -152,7 +155,7 @@ export function DailyRevenueChart({ data }: { data: DailySales[] }) {
           {hover != null && (
             <div className="tooltip" style={{
               left: `${((padL + hover * slot + slot / 2) / width) * 100}%`,
-              top: `${(y(data[hover].revenue) / height) * 100}%`,
+              top: `${(y(data[hover].revenue ?? 0) / height) * 100}%`,
             }}>
               <div className="t">{data[hover].date}</div>
               <div>Revenue <strong>{money(data[hover].revenue)}</strong></div>

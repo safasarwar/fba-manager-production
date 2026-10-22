@@ -33,15 +33,15 @@ The models in `backend/app/integrations/sp_api/models.py` and the mapping in `ma
 
 ### Orders API v2026-01-01 (`searchOrders`)
 8. The docs don't say which data sets are returned when `includedData` is omitted. We will request `FULFILLMENT,PROCEEDS` explicitly. A missing `fulfillment` block rejects the order; a missing `proceeds` block gives a warning and an unknown total (common for pending orders).
-9. **Business meaning of `proceeds.grandTotal` is unverified.** It may not equal the "order revenue" the mock data uses (tax, shipping and promotions could be included or excluded). It must be confirmed before live revenue figures are shown.
+9. **Decided (commit 3):** it's stored only as the order total and isn't treated as revenue or used in financial KPIs until confirmed (see `SP_API_SYNC_RECOVERY.md`). **Business meaning of `proceeds.grandTotal` is still unverified.** It may not equal the "order revenue" the mock data uses (tax, shipping and promotions could be included or excluded). It must be confirmed before live revenue figures are shown.
 10. `product.price.unitPrice` is assumed to be the per-unit price. Line totals aren't derived yet.
 11. **An unknown `fulfillmentStatus` rejects the order.** It could hide a cancellation, so we don't guess revenue. A new Amazon status will therefore stop the sync until the mapping is updated, which is deliberate.
 12. `salesChannel.marketplaceId` is optional. Orders without it are accepted, on the assumption that the request's `marketplaceIds` filter applied. An order from another marketplace is rejected.
-13. Currency is recorded but not yet restricted to USD. Commit 3 decides.
+13. **Decided (commit 3):** any non-USD amount rejects the record (US marketplace only); nothing is converted or assumed to be USD.
 14. **Personal data:** `BUYER` and `RECIPIENT` are never requested (refused in the HTTP core) and have no models, so they're dropped at parse time. If such blocks ever appear, they're only counted (`personal_data_discarded`), never read or stored. A non-zero count should be investigated.
 
 ### FBA Inventory API v1 (`getInventorySummaries`, `details=true`)
-15. Inbound stages are kept **separate**: `inboundWorkingQuantity` (shipment created, not yet shipped), `inboundShippedQuantity` (in transit) and `inboundReceivingQuantity` (being received). They aren't pre-summed. Commit 3 must decide which stages count towards replenishment cover. **Proposal for review:** shipped + receiving, excluding working, because working shipments can still change or be cancelled.
+15. Inbound stages are kept **separate**: `inboundWorkingQuantity` (shipment created, not yet shipped), `inboundShippedQuantity` (in transit) and `inboundReceivingQuantity` (being received). They aren't pre-summed. **Decided (commit 3):** the components are stored separately; shipped + receiving is kept only as a labelled *estimated inbound*, which is never added to fulfillable stock or days of cover.
 16. A missing quantity means **unknown (`None`), not zero**.
 17. A duplicate `sellerSku` on one page is rejected. If real responses can list the same SKU once per `condition`, that rule needs revisiting.
 18. Only `total*` fields of the reserved, unfulfillable and researching breakdowns are mapped.

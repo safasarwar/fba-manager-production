@@ -13,12 +13,12 @@ class ORM(BaseModel):
 
 class ProductOut(ORM):
     sku: str
-    asin: str
+    asin: str | None
     parent_sku: str | None
     is_parent: bool
     variation_theme: str | None
-    title: str
-    brand: str
+    title: str | None
+    brand: str | None
     size: str | None
     status: str
     listing_issues: int
@@ -39,16 +39,16 @@ class ProductGroupOut(BaseModel):
 class OrderItemOut(ORM):
     sku: str
     quantity: int
-    item_price: float
+    item_price: float | None
 
 
 class OrderOut(ORM):
     amazon_order_id: str
     purchase_date: datetime
     status: str
-    fulfillment_channel: str
-    order_total: float
-    currency: str
+    fulfillment_channel: str | None
+    order_total: float | None  # live: proceeds.grandTotal, not confirmed as revenue
+    currency: str | None
     ship_state: str | None
     data_source: str
     items: list[OrderItemOut]
@@ -59,23 +59,24 @@ class ReplenishmentOut(BaseModel):
     title: str
     size: str | None
     parent_sku: str | None
-    fulfillable: int
-    inbound: int
-    reserved: int
-    unfulfillable: int
+    fulfillable: int | None
+    inbound: int | None
+    reserved: int | None
+    unfulfillable: int | None
     units_sold_30d: int
     daily_velocity: float
     days_of_cover: float | None
     reorder_point: int
-    recommended_order_qty: int
+    recommended_order_qty: int | None
     status: str
     captured_at: datetime
     data_source: str
+    inbound_basis: str
 
 
 class PricingRowOut(BaseModel):
     sku: str
-    title: str
+    title: str | None
     size: str | None
     current_price: float | None
     min_price: float | None

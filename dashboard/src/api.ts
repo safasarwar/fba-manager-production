@@ -17,9 +17,10 @@ export interface Status {
   alerts: AlertCounts;
   last_runs: JobRun[]; server_time: string;
 }
-export interface DailySales { date: string; orders: number; units: number; revenue: number }
+/** revenue is null for live data: Amazon order totals are not confirmed as revenue. */
+export interface DailySales { date: string; orders: number; units: number; revenue: number | null }
 export interface Overview {
-  sales_30d: { orders: number; units: number; revenue: number };
+  sales_30d: { orders: number; units: number; revenue: number | null };
   ppc_30d: { spend: number; sales: number; acos: number | null; roas: number | null };
   tacos_30d: number | null;
   inventory_status: Record<string, number>;
@@ -38,9 +39,10 @@ export interface Order {
   ship_state: string | null; data_source: string; items: { sku: string; quantity: number }[];
 }
 export interface InventoryRow {
-  sku: string; title: string; size: string | null; fulfillable: number; inbound: number;
-  reserved: number; units_sold_30d: number; daily_velocity: number; days_of_cover: number | null;
-  reorder_point: number; recommended_order_qty: number; status: string; data_source: string;
+  sku: string; title: string; size: string | null; fulfillable: number | null; inbound: number | null;
+  reserved: number | null; units_sold_30d: number; daily_velocity: number; days_of_cover: number | null;
+  reorder_point: number; recommended_order_qty: number | null; status: string; data_source: string;
+  inbound_basis: string;
 }
 export interface PricingRow {
   sku: string; title: string; size: string | null; current_price: number | null;

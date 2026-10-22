@@ -18,7 +18,13 @@ class IntegrationError(Exception):
 
 
 class TransientIntegrationError(IntegrationError):
-    """Safe to retry (throttling, timeouts, 5xx). Only raised for idempotent reads."""
+    """Safe to retry (throttling, timeouts, 5xx). Only raised for idempotent reads.
+
+    job_retry=False means the client already retried within its wait budget; the job runner must
+    not start another round of retries in the same run (the scheduler retries next interval).
+    """
+
+    job_retry = True
 
 
 class PermanentIntegrationError(IntegrationError):
