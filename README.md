@@ -2,7 +2,12 @@
 
 Management system for a US Amazon FBA seller account: listings and size variations, account health, orders, FBA inventory and replenishment, pricing, PPC, alerts, and scheduled automation with audit history.
 
-> **Current state: Phase 1 (foundation + mock demo).** All data is **fictional mock data** generated locally. No Amazon account is connected. Live integrations are stubs that refuse to run, so they never return placeholder data. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, phases, dependencies and risks.
+> **Current state: not production-ready.** The working demo runs on **fictional mock data**. A read-only live SP-API integration (listings, orders, FBA inventory) is built and tested only against mocked responses. **No real Amazon account has been connected or verified**, the registration route is undecided, and pricing and account-health integrations don't exist yet.
+>
+> * Live setup, the registration-route comparison and the read-only `sp-api-check` command: [docs/SP_API_SETUP.md](docs/SP_API_SETUP.md)
+> * Sync recovery rules: [docs/SP_API_SYNC_RECOVERY.md](docs/SP_API_SYNC_RECOVERY.md)
+> * Schema assumptions: [docs/SP_API_SCHEMA_ASSUMPTIONS.md](docs/SP_API_SCHEMA_ASSUMPTIONS.md)
+> * Architecture, phases and risks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ```
 backend/    FastAPI + SQLAlchemy API, jobs, scheduler, CLI, tests

@@ -41,7 +41,7 @@ Key rules, enforced in code and covered by tests:
 | Phase | Scope | Status |
 |---|---|---|
 | **1. Foundation + mock demo** | Config/modes, DB, audit, job runner, scheduler, CLI, mock SP-API/Ads clients, read-only sync jobs, alerts, replenishment calc, guarded price change (mock), dashboard, tests | **Done** |
-| 2. SP-API read integration | LWA auth, rate limiting, Orders, FBA Inventory, Catalog/Listings, Pricing, Reports API (account health / listings reports); Alembic migrations; Postgres option; recorded-fixture contract tests | Next |
+| 2. SP-API read integration | LWA auth, rate limiting, Orders (v2026-01-01), FBA Inventory, Listings: **built, mock-HTTP tested only**. Still to do: registration route (unresolved), first real or sandbox verification, Alembic migrations, Postgres option, Reports API for >1,000 SKUs. Pricing and account-health reads moved to later phases. | **In progress: not verified against Amazon** |
 | 3. Account health + listing monitoring | Account Health / performance notifications, listing issue reports, suppressed-listing detection, notification routing (Slack/email) | |
 | 4. Pricing analysis + controlled changes | Rules engine (floor/ceiling, margin, Buy Box), proposal queue with human approval, Listings Items PATCH behind `pricing` scope, read-back verification | |
 | 5. Ads API analytics + optimisation | Ads reports v3, search-term analysis, bid/budget proposals, approval queue, `ppc` scope writes with read-back | |
