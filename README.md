@@ -8,6 +8,7 @@ Management system for a US Amazon FBA seller account: listings and size variatio
 > * Sync recovery rules: [docs/SP_API_SYNC_RECOVERY.md](docs/SP_API_SYNC_RECOVERY.md)
 > * Schema assumptions: [docs/SP_API_SCHEMA_ASSUMPTIONS.md](docs/SP_API_SCHEMA_ASSUMPTIONS.md)
 > * Architecture, phases and risks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> * Hosted mock-only demo (Fly.io, prepared but not deployed): [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ```
 backend/    FastAPI + SQLAlchemy API, jobs, scheduler, CLI, tests

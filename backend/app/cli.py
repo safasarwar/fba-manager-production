@@ -15,6 +15,12 @@ User management (passwords are prompted for, never passed as arguments):
   unlock NAME                               clear a login lockout
   list-users
 
+Database (SQLite):
+  db-info                show path, integrity, data mode, schema version and row counts
+  backup-db [--dest DIR] write a verified backup (default BACKUP_DIR, keeps BACKUP_KEEP)
+  restore-db FILE --yes  OFFLINE ONLY (stop the app first): restore a verified backup; the
+                         current database is backed up first
+
 SP-API (read-only; never run without the account owner's approval):
   sp-api-check [--operation listings|inventory] [--confirm]
                          without --confirm only prints the plan and sends nothing (exit 9)
@@ -55,6 +61,41 @@ def _read_password(from_stdin: bool) -> str:
     if first != getpass.getpass("Repeat password: "):
         raise UserAdminError("Passwords do not match")
     return first
+
+
+def _db_command(settings, args) -> int:
+    from pathlib import Path
+
+    from app.backup import BackupError, backup_database, inspect, restore_database, sqlite_path
+
+    db = sqlite_path(settings.resolved_database_url)
+    if db is None:
+        print("Only SQLite databases are supported by these commands.", file=sys.stderr)
+        return 2
+    try:
+        if args.cmd == "db-info":
+            if not db.exists():
+                print(f"No database yet at {db}", file=sys.stderr)
+                return 1
+            _print({"path": str(db), **inspect(db)})
+        elif args.cmd == "backup-db":
+            dest = Path(args.dest) if args.dest else settings.resolved_backup_dir
+            path = backup_database(db, dest, label="manual",
+                                   keep=None if args.dest else settings.backup_keep)
+            _print({"backup": str(path), **inspect(path)})
+        else:
+            if not args.yes:
+                print("restore-db replaces the database. Stop the app first, then re-run with "
+                      "--yes.", file=sys.stderr)
+                return 2
+            safety = restore_database(Path(args.file), db, settings.data_source,
+                                      settings.resolved_backup_dir)
+            _print({"restored_from": args.file, "previous_database_saved_to": str(safety),
+                    **inspect(db)})
+    except BackupError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 USER_COMMANDS = {"create-user", "set-password", "set-role", "deactivate", "activate", "unlock",
@@ -109,6 +150,12 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("deactivate", "activate", "unlock"):
         sub.add_parser(name).add_argument("name")
     sub.add_parser("list-users")
+    sub.add_parser("db-info")
+    bk = sub.add_parser("backup-db")
+    bk.add_argument("--dest", help="folder for the backup (default: BACKUP_DIR)")
+    rs = sub.add_parser("restore-db")
+    rs.add_argument("file")
+    rs.add_argument("--yes", action="store_true", help="confirm the app is stopped")
     ck = sub.add_parser("sp-api-check")
     ck.add_argument("--operation", choices=["listings", "inventory"], default="listings")
     ck.add_argument("--confirm", action="store_true",
@@ -117,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = get_settings()
     configure_logging(settings)
+    if args.cmd in ("db-info", "backup-db", "restore-db"):  # never opens the app/migrations
+        return _db_command(settings, args)
     if args.cmd == "sp-api-check":  # no database, jobs or mock data involved
         from app.sp_api_check import run_check
         return run_check(settings, check=args.operation, confirm=args.confirm)

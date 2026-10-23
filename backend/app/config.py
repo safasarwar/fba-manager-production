@@ -27,6 +27,13 @@ LIVE_MUTATIONS_ACK_PHRASE = "I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT"
 MUTATION_SCOPES = frozenset({"pricing", "ppc", "listings", "inventory"})
 
 
+# Present only in the demo Docker image (see Dockerfile). Its existence forces the mock lock.
+MOCK_LOCK_FILE = BACKEND_DIR / "MOCK_LOCK"
+AMAZON_CREDENTIAL_FIELDS = (
+    "sp_api_lwa_client_id", "sp_api_lwa_client_secret", "sp_api_refresh_token",
+    "sp_api_seller_id", "ads_api_client_id", "ads_api_client_secret", "ads_api_refresh_token",
+    "ads_api_profile_id")
+
 SP_API_REGIONS = {"na": "https://sellingpartnerapi-na.amazon.com",
                   "eu": "https://sellingpartnerapi-eu.amazon.com",
                   "fe": "https://sellingpartnerapi-fe.amazon.com"}
@@ -65,6 +72,26 @@ class Settings(BaseSettings):
     environment: Environment = Environment.DEVELOPMENT
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     api_docs_enabled: bool | None = None  # None -> on in development, off in production
+    # Host header allow-list (TrustedHostMiddleware). Required in production.
+    allowed_hosts: str = ""
+    # Header carrying the real client IP, set (and overwritten) by the hosting proxy, e.g.
+    # "Fly-Client-IP" on Fly.io. Only name a header the proxy always overwrites; never a
+    # client-controlled one like X-Forwarded-For. None -> the direct peer address.
+    client_ip_header: str | None = None
+    dashboard_dist: Path = BACKEND_DIR.parent / "dashboard" / "dist"
+
+    # --- Demo safety & data protection ------------------------------------------------------
+    # Mock lock: refuse live mode, live mutations and Amazon credentials. Also enforced by the
+    # MOCK_LOCK file baked into the demo Docker image, which no environment variable can undo.
+    mock_lock: bool = False
+    backup_dir: Path | None = None  # default: <data_dir>/backups
+    backup_keep: int = Field(default=14, ge=1, le=365)
+    # Optional first-start accounts (host secrets). Created only if the user does not exist yet;
+    # never reset or overwritten on later starts. No defaults exist in code.
+    bootstrap_admin_username: str | None = None
+    bootstrap_admin_password: SecretStr | None = None
+    bootstrap_viewer_username: str | None = None
+    bootstrap_viewer_password: SecretStr | None = None
 
     # --- Authentication ---------------------------------------------------------------------
     session_idle_minutes: int = Field(default=30, ge=5, le=720)
@@ -133,6 +160,22 @@ class Settings(BaseSettings):
                 raise ValueError("SESSION_COOKIE_SECURE=false is not allowed in production")
             if any(o.startswith("http://") for o in self.cors_origin_list):
                 raise ValueError("CORS_ORIGINS must all be https:// in production")
+            if not self.allowed_host_list:
+                raise ValueError("ALLOWED_HOSTS must be set in production (e.g. myapp.fly.dev)")
+        if self.mock_locked:
+            if self.app_mode is not AppMode.MOCK:
+                raise ValueError("This build is mock-locked: APP_MODE must be 'mock'")
+            if self.live_mutations_enabled or self.live_mutations_ack or self.live_mutation_scopes:
+                raise ValueError("This build is mock-locked: live-mutation settings are not allowed")
+            if any(getattr(self, f) for f in AMAZON_CREDENTIAL_FIELDS):
+                raise ValueError("This build is mock-locked: Amazon credentials must not be "
+                                 "configured (SP_API_* / ADS_API_* settings are set)")
+        for role in ("admin", "viewer"):
+            user = getattr(self, f"bootstrap_{role}_username")
+            pw = getattr(self, f"bootstrap_{role}_password")
+            if bool(user) != bool(pw):
+                raise ValueError(f"BOOTSTRAP_{role.upper()}_USERNAME and "
+                                 f"BOOTSTRAP_{role.upper()}_PASSWORD must be set together")
         if self.sp_api_region not in SP_API_REGIONS:
             raise ValueError(f"SP_API_REGION must be one of {sorted(SP_API_REGIONS)}")
         if self.sp_api_endpoint is not None and not SP_API_HOST_RE.match(self.sp_api_endpoint):
@@ -177,6 +220,18 @@ class Settings(BaseSettings):
         return (self.sp_api_endpoint or SP_API_REGIONS[self.sp_api_region]).rstrip("/")
 
     @property
+    def mock_locked(self) -> bool:
+        return self.mock_lock or MOCK_LOCK_FILE.exists()
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [h.strip() for h in self.allowed_hosts.split(",") if h.strip()]
+
+    @property
+    def resolved_backup_dir(self) -> Path:
+        return self.backup_dir or (self.data_dir / "backups")
+
+    @property
     def is_production(self) -> bool:
         return self.environment is Environment.PRODUCTION
 
@@ -206,6 +261,7 @@ class Settings(BaseSettings):
         return {
             "app_mode": self.app_mode.value,
             "environment": self.environment.value,
+            "mock_locked": self.mock_locked,
             "live_mutations_enabled": self.live_mutations_enabled,
             "live_mutations_armed": self.live_mutations_armed,
             "live_mutation_scopes": sorted(self.live_mutation_scope_set),

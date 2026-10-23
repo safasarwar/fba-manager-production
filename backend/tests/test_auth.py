@@ -271,21 +271,26 @@ def test_actions_are_attributed_to_the_logged_in_user(app_client, seeded):
 # --- environment & live-mode safety --------------------------------------------------------
 
 
+PROD = dict(environment="production", cors_origins="https://fba.example.com",
+            allowed_hosts="fba.example.com")
+
+
 def test_production_settings_are_hardened(tmp_path):
-    s = make_settings(tmp_path, environment="production", cors_origins="https://fba.example.com")
+    s = make_settings(tmp_path, **PROD)
     assert s.cookie_secure and s.session_cookie_name.startswith("__Host-") and not s.docs_enabled
     with pytest.raises(ValidationError):
-        make_settings(tmp_path, environment="production", cors_origins="http://insecure.example")
+        make_settings(tmp_path, **{**PROD, "cors_origins": "http://insecure.example"})
     with pytest.raises(ValidationError):
-        make_settings(tmp_path, environment="production", session_cookie_secure=False,
-                      cors_origins="https://fba.example.com")
+        make_settings(tmp_path, **PROD, session_cookie_secure=False)
+    with pytest.raises(ValidationError, match="ALLOWED_HOSTS"):
+        make_settings(tmp_path, **{**PROD, "allowed_hosts": ""})
 
 
 def test_production_app_hides_api_docs(tmp_path):
     from app.container import build_container
-    s = make_settings(tmp_path, environment="production", cors_origins="https://fba.example.com")
+    s = make_settings(tmp_path, **PROD)
     c = build_container(s)
-    with TestClient(create_app(s, c)) as tc:
+    with TestClient(create_app(s, c), base_url="https://fba.example.com") as tc:
         assert tc.get("/docs").status_code == 404 and tc.get("/openapi.json").status_code == 404
     c.engine.dispose()
 

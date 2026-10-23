@@ -43,7 +43,7 @@ class Container:
 def build_container(settings: Settings, sleep: Callable[[float], None] = time.sleep) -> Container:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     engine = make_engine(settings.resolved_database_url)
-    init_db(engine, settings.data_source)
+    init_db(engine, settings.data_source, backup_dir=settings.resolved_backup_dir)
     sf = make_session_factory(engine)
     clients = ClientFactory(settings)
     notifier = Notifier(settings)

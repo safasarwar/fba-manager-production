@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import DateTime, Engine, create_engine, event, select
+from sqlalchemy import Connection, DateTime, Engine, create_engine, event, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.types import TypeDecorator
 
@@ -65,10 +67,30 @@ def make_session_factory(engine: Engine) -> sessionmaker:
     return sessionmaker(bind=engine, expire_on_commit=False, future=True)
 
 
-def init_db(engine: Engine, data_mode: str) -> None:
-    """Create tables and pin the database to a data mode. Refuses to open a DB of the other mode."""
+class SchemaTooNewError(RuntimeError):
+    """The database was migrated by a newer release than this code (e.g. after a rollback)."""
+
+
+# Ordered schema migrations: (version, description, fn(connection)). Version 1 is the baseline
+# schema created by `create_all` up to release 0.1.x. To change the schema later: append
+# (N, "...", fn) where fn issues ALTER TABLE / data fixes against an EXISTING database; new
+# databases get the latest schema from create_all and are stamped with the latest version.
+MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
+    (1, "baseline schema (release 0.1.x)", lambda conn: None),
+]
+LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def init_db(engine: Engine, data_mode: str, backup_dir: Path | None = None) -> None:
+    """Create tables, pin the database to a data mode and apply pending schema migrations.
+
+    * Refuses to open a database of the other mode (mock vs live).
+    * Refuses to open a database whose schema is newer than this code (rollback protection).
+    * Before migrating an existing SQLite database, writes a verified backup to backup_dir.
+    """
     from app import models  # noqa: F401  (register tables)
 
+    is_new = not inspect(engine).has_table("app_meta")
     Base.metadata.create_all(engine)
     with sessionmaker(bind=engine)() as session:
         meta = session.scalar(select(models.AppMeta).where(models.AppMeta.key == "data_mode"))
@@ -80,3 +102,36 @@ def init_db(engine: Engine, data_mode: str) -> None:
                 f"Database was created in '{meta.value}' mode but APP_MODE is '{data_mode}'. "
                 "Use a separate DATABASE_URL per mode."
             )
+        row = session.get(models.AppMeta, "schema_version")
+        if row is None:
+            # New database: create_all already built the latest schema. Existing database from
+            # before versioning: it is at the baseline.
+            version = LATEST_SCHEMA_VERSION if is_new else 1
+            row = models.AppMeta(key="schema_version", value=str(version))
+            session.add(row)
+            session.commit()
+        version = int(row.value)
+
+    if version > LATEST_SCHEMA_VERSION:
+        raise SchemaTooNewError(
+            f"Database schema version {version} is newer than this release supports "
+            f"({LATEST_SCHEMA_VERSION}). Deploy the newer release or restore a matching backup.")
+    pending = [m for m in MIGRATIONS if m[0] > version]
+    if not pending:
+        return
+
+    from app.backup import backup_database
+
+    # engine.url.database is the real file path (str(engine.url) percent-encodes "C:" etc.)
+    database = engine.url.database
+    db_file = (Path(database) if engine.url.get_backend_name() == "sqlite"
+               and database not in (None, "", ":memory:") else None)
+    if db_file is not None and backup_dir is not None:
+        backup_database(db_file, backup_dir,
+                        label=f"pre-migration-v{version}-to-v{LATEST_SCHEMA_VERSION}")
+    for number, description, migrate in pending:
+        with engine.begin() as conn:
+            migrate(conn)
+            conn.execute(text("update app_meta set value = :v where key = 'schema_version'"),
+                         {"v": str(number)})
+        logging.getLogger("fba.db").info("applied migration %d: %s", number, description)

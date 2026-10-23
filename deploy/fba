@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run the backend CLI as the app user so files it creates (backups, the database) stay writable
+# by the app. Usage inside the container:  fba db-info | fba backup-db | fba create-user ...
+set -eu
+cd /app/backend
+if [ "$(id -u)" = "0" ]; then
+    exec setpriv --reuid=fba --regid=fba --init-groups python -m app.cli "$@"
+fi
+exec python -m app.cli "$@"

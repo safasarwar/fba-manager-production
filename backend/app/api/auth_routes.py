@@ -11,6 +11,17 @@ from app.auth.service import AuthContext, LoginFailed, LoginThrottled, permissio
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+def client_ip(request: Request, settings) -> str | None:
+    """The real client IP. Behind a hosting proxy every request comes from the proxy, so the
+    proxy's own header (e.g. Fly-Client-IP, which the proxy overwrites) is used when configured;
+    otherwise the direct peer address."""
+    if settings.client_ip_header:
+        value = request.headers.get(settings.client_ip_header, "").strip()
+        if value:
+            return value[:64]
+    return request.client.host if request.client else None
+
+
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
@@ -27,7 +38,7 @@ def login(body: LoginIn, request: Request, response: Response):
     c = request.app.state.container
     try:
         token, ctx = c.auth.login(body.username, body.password,
-                                  ip=request.client.host if request.client else None,
+                                  ip=client_ip(request, c.settings),
                                   user_agent=request.headers.get("user-agent"))
     except LoginThrottled as e:
         raise HTTPException(429, str(e))

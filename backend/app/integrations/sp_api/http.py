@@ -319,6 +319,9 @@ class SpApiHttpClient:
 def build_sp_api_http_client(settings: Settings, *, transport: httpx.BaseTransport | None = None,
                              lwa_transport: httpx.BaseTransport | None = None,
                              **kwargs) -> SpApiHttpClient:
+    if settings.mock_locked:
+        raise IntegrationNotConfigured(
+            "This build is mock-locked: the SP-API client is disabled and cannot contact Amazon.")
     missing = [env for env, value in (
         ("SP_API_LWA_CLIENT_ID", settings.sp_api_lwa_client_id),
         ("SP_API_LWA_CLIENT_SECRET", settings.sp_api_lwa_client_secret),

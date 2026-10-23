@@ -14,7 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from app import __version__
 from app.api.auth_routes import router as auth_router
 from app.api.routes import public_router, router
-from app.config import BACKEND_DIR, Settings, get_settings
+from app.auth.bootstrap import bootstrap_users
+from app.config import Settings, get_settings
 from app.container import Container, build_container
 from app.integrations.base import (
     IntegrationError,
@@ -27,7 +28,6 @@ from app.services.pricing import PriceValidationError, UnconfirmedMutation
 
 log = logging.getLogger("fba.api")
 
-DASHBOARD_DIST = BACKEND_DIR.parent / "dashboard" / "dist"
 
 
 def create_app(settings: Settings | None = None, container: Container | None = None) -> FastAPI:
@@ -37,11 +37,13 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        log.info("Starting FBA manager v%s in %s mode (db=%s)", __version__,
-                 settings.app_mode.value.upper(), settings.resolved_database_url)
+        log.info("Starting FBA manager v%s in %s mode (db=%s, environment=%s, mock_locked=%s)",
+                 __version__, settings.app_mode.value.upper(), settings.resolved_database_url,
+                 settings.environment.value, settings.mock_locked)
         if settings.is_mock and settings.mock_auto_seed and container.is_empty():
             log.info("Mock database is empty - seeding fictional demo data")
             container.seed_mock_data(trigger="auto_seed")
+        bootstrap_users(container.auth, settings)
         yield
         container.engine.dispose()
 
@@ -53,6 +55,19 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list,
                        allow_methods=["*"], allow_headers=["*"],
                        expose_headers=["X-Data-Mode"])
+
+    allowed_hosts = {h.lower() for h in settings.allowed_host_list}
+
+    @app.middleware("http")
+    async def trusted_hosts(request: Request, call_next):
+        # Host allow-list (production). /api/health is exempt because platform health checks
+        # call the machine directly, not through the public hostname; it reveals nothing.
+        if allowed_hosts and request.url.path != "/api/health":
+            host = request.headers.get("host", "").split(":")[0].lower()
+            if host not in allowed_hosts:
+                return JSONResponse(status_code=400, content={"error": "invalid_host",
+                                                              "detail": "Invalid host header"})
+        return await call_next(request)
 
     @app.middleware("http")
     async def data_mode_header(request: Request, call_next):
@@ -101,8 +116,8 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     app.include_router(router)
 
     # Serve the built dashboard (npm run build) from the same origin when it exists.
-    if Path(DASHBOARD_DIST, "index.html").exists():
-        app.mount("/", StaticFiles(directory=DASHBOARD_DIST, html=True), name="dashboard")
+    if Path(settings.dashboard_dist, "index.html").exists():
+        app.mount("/", StaticFiles(directory=settings.dashboard_dist, html=True), name="dashboard")
 
     return app
 

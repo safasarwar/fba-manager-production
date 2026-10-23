@@ -1,0 +1,50 @@
+# Fly.io configuration for the MOCK-LOCKED demo. Nothing is created until you run `fly launch` /
+# `fly deploy` yourself (see docs/DEPLOYMENT.md). Replace every CHANGE-ME first.
+# The app name is permanent: it becomes the stable URL https://<app>.fly.dev.
+app = "CHANGE-ME"
+primary_region = "iad"            # pick the region closest to you and the client
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  APP_MODE = "mock"
+  MOCK_LOCK = "true"              # the image also contains a MOCK_LOCK file
+  ENVIRONMENT = "production"
+  ALLOWED_HOSTS = "CHANGE-ME.fly.dev"
+  CORS_ORIGINS = "https://CHANGE-ME.fly.dev"
+  CLIENT_IP_HEADER = "Fly-Client-IP"   # set and overwritten by Fly's proxy
+  DATA_DIR = "/data"
+  LOG_DIR = "/data/logs"
+  MOCK_AUTO_SEED = "true"         # only seeds an EMPTY database (first start)
+  BACKUP_KEEP = "14"
+  # Secrets (never here): fly secrets set BOOTSTRAP_ADMIN_USERNAME=... BOOTSTRAP_ADMIN_PASSWORD=...
+
+# Persistent volume: the SQLite database, user accounts, logs and on-volume backups live here.
+[[mounts]]
+  source = "fba_data"
+  destination = "/data"
+  initial_size = "1gb"
+  scheduled_snapshots = true      # daily volume snapshots (Fly default)
+  snapshot_retention = 14         # days (Fly default is 5)
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Always on (~$3.69/month for this VM size). For lower cost with cold starts, set
+  # auto_stop_machines = "stop", auto_start_machines = true, min_machines_running = 0
+  # (Fly recommends enabling or disabling autostop and autostart together).
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "30s"          # first start seeds mock data
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/api/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

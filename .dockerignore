@@ -1,0 +1,20 @@
+# Keep secrets, data, caches and local artifacts out of the build context and the image.
+.git
+**/.env
+**/.env.*
+!backend/.env.example
+backend/.venv
+backend/data
+backend/logs
+backend/tests
+backend/.pytest_cache
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.db-wal
+**/*.db-shm
+dashboard/node_modules
+dashboard/dist
+**/*.tsbuildinfo
+docs
+*.md
