@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, UNAUTHORIZED_EVENT, type Me } from "./api";
-import { useApi, when } from "./components";
+import { FreshnessPanel, FreshnessStrip, useApi, when } from "./components";
 import { Login } from "./Login";
 import {
   AlertsView, AutomationView, InventoryView, OrdersView, OverviewView, PpcView, PricingView, ProductsView,
@@ -9,6 +9,13 @@ import {
 
 const TABS = ["Overview", "Products", "Orders", "Inventory", "Pricing", "PPC", "Alerts", "Automation"] as const;
 type Tab = (typeof TABS)[number];
+
+/** Data categories each tab depends on (see backend services/freshness.py). */
+const TAB_DATA: Record<Tab, string[]> = {
+  Overview: ["orders", "ppc", "inventory", "account_health"], Products: ["listings"],
+  Orders: ["orders"], Inventory: ["inventory", "orders"], Pricing: ["pricing", "listings"],
+  PPC: ["ppc"], Alerts: [], Automation: [],
+};
 
 export default function App() {
   // undefined = still checking the session cookie, null = signed out
@@ -69,6 +76,8 @@ function Dashboard({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         </div>
       )}
 
+      {s && <FreshnessPanel items={s.freshness ?? []} />}
+
       <nav className="tabs" role="tablist">
         {TABS.map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
@@ -82,6 +91,8 @@ function Dashboard({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         ))}
       </nav>
 
+      {s && <FreshnessStrip items={s.freshness ?? []} categories={TAB_DATA[tab]} />}
+
       <main key={`${tab}-${refreshKey}`}>
         {tab === "Overview" && <OverviewView />}
         {tab === "Products" && <ProductsView />}
@@ -90,7 +101,7 @@ function Dashboard({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         {tab === "Pricing" && <PricingView status={s} can={can} />}
         {tab === "PPC" && <PpcView />}
         {tab === "Alerts" && <AlertsView onChange={status.reload} can={can} />}
-        {tab === "Automation" && <AutomationView onChange={status.reload} can={can} />}
+        {tab === "Automation" && <AutomationView onChange={status.reload} can={can} freshness={s?.freshness ?? []} />}
       </main>
     </div>
   );

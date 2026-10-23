@@ -10,12 +10,20 @@ export interface JobRun {
 export interface AlertCounts {
   active: number; unacknowledged: number; active_by_severity: Record<string, number>;
 }
+/** Freshness of one data category, from its latest SUCCESSFUL sync (backend services/freshness.py). */
+export interface DataFreshness {
+  category: string; label: string; job_name: string;
+  status: "fresh" | "stale" | "failed" | "partial" | "never_run" | "unknown";
+  message: string; interval_minutes: number | null; stale_after_minutes: number | null;
+  last_success_at: string | null; last_attempt_at: string | null;
+  last_attempt_status: string | null; age_minutes: number | null;
+}
 export interface Status {
   version: string; mode: "mock" | "live"; notice: string;
   config: Record<string, unknown> & { live_mutations_armed: boolean; price_max_change_pct: number };
   counts: { products: number; orders: number };
   alerts: AlertCounts;
-  last_runs: JobRun[]; server_time: string;
+  last_runs: JobRun[]; freshness: DataFreshness[]; server_time: string;
 }
 /** revenue is null for live data: Amazon order totals are not confirmed as revenue. */
 export interface DailySales { date: string; orders: number; units: number; revenue: number | null }
@@ -43,6 +51,10 @@ export interface InventoryRow {
   reserved: number | null; units_sold_30d: number; daily_velocity: number; days_of_cover: number | null;
   reorder_point: number; recommended_order_qty: number | null; status: string; data_source: string;
   inbound_basis: string;
+  /** sellable stock <= reorder point; null = can't be determined */
+  reorder_triggered: boolean | null;
+  /** target stock level, NOT an order quantity */
+  order_up_to_qty: number | null; recommendation_note: string;
 }
 export interface PricingRow {
   sku: string; title: string; size: string | null; current_price: number | null;

@@ -72,6 +72,9 @@ class ReplenishmentOut(BaseModel):
     captured_at: datetime
     data_source: str
     inbound_basis: str
+    reorder_triggered: bool | None
+    order_up_to_qty: int | None  # target stock level, not an order quantity
+    recommendation_note: str
 
 
 class PricingRowOut(BaseModel):

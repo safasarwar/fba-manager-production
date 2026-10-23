@@ -1,6 +1,10 @@
 import { useMemo, useState } from "react";
-import { api, ApiError, type PricingRow, type PriceChangeResult, type Status } from "./api";
-import { Badge, DailyRevenueChart, Kpi, Loadable, money, num, pct, useApi, when } from "./components";
+import {
+  api, ApiError, type PricingRow, type PriceChangeResult, type Status, type DataFreshness, type InventoryRow,
+} from "./api";
+import {
+  Badge, DailyRevenueChart, Kpi, Loadable, money, num, pct, useApi, when, FreshnessBadge,
+} from "./components";
 
 // --- Overview -----------------------------------------------------------------------------
 
@@ -124,6 +128,14 @@ export function OrdersView() {
 
 const INV_ORDER = ["out_of_stock", "critical", "low", "healthy", "overstock", "no_sales"];
 
+/** Order quantity only when the reorder point is reached; otherwise say why there is none. */
+function recommendCell(r: InventoryRow) {
+  if (r.reorder_triggered == null) return <span className="muted">n/a</span>;
+  if (!r.reorder_triggered) return <span className="muted">not needed</span>;
+  if (!r.recommended_order_qty) return <span className="muted">covered by inbound</span>;
+  return <strong>{num(r.recommended_order_qty)}</strong>;
+}
+
 export function InventoryView() {
   const st = useApi(api.inventory);
   return (
@@ -137,7 +149,9 @@ export function InventoryView() {
           <thead><tr><th>SKU</th><th>Size</th><th>Status</th><th className="num">Fulfillable</th>
             <th className="num">Inbound</th><th className="num">Reserved</th><th className="num">Sold 30d</th>
             <th className="num">Units/day</th><th className="num">Days of cover</th>
-            <th className="num">Reorder point</th><th className="num">Recommend</th></tr></thead>
+            <th className="num">Reorder point</th>
+            <th className="num" title="Order quantity, only when sellable stock is at or below the reorder point">Recommend</th>
+            <th className="num" title="Target stock level used to size an order - not an order quantity">Order-up-to</th></tr></thead>
           <tbody>{[...rows].sort((a, b) => INV_ORDER.indexOf(a.status) - INV_ORDER.indexOf(b.status))
             .map((r) => (
               <tr key={r.sku}>
@@ -150,7 +164,8 @@ export function InventoryView() {
                 <td className="num">{r.daily_velocity.toFixed(1)}</td>
                 <td className="num">{r.days_of_cover == null ? "–" : r.days_of_cover.toFixed(0)}</td>
                 <td className="num">{num(r.reorder_point)}</td>
-                <td className="num"><strong>{r.recommended_order_qty ? num(r.recommended_order_qty) : "–"}</strong></td>
+                <td className="num" title={r.recommendation_note}>{recommendCell(r)}</td>
+                <td className="num muted" title="Target stock level, not an order quantity">{num(r.order_up_to_qty)}</td>
               </tr>))}</tbody>
         </table></div>
       )}</Loadable>
@@ -338,7 +353,9 @@ export function AlertsView({ onChange, can }: { onChange: () => void; can: Can }
 
 // --- Automation ---------------------------------------------------------------------------
 
-export function AutomationView({ onChange, can }: { onChange: () => void; can: Can }) {
+export function AutomationView({ onChange, can, freshness }: {
+  onChange: () => void; can: Can; freshness: DataFreshness[];
+}) {
   const jobs = useApi(api.jobs);
   const runs = useApi(api.runs);
   const [busy, setBusy] = useState<string | null>(null);
@@ -364,13 +381,21 @@ export function AutomationView({ onChange, can }: { onChange: () => void; can: C
         <h2>Scheduled jobs</h2>
         <Loadable state={jobs}>{(js) => js.length === 0 ? <div className="empty">No jobs registered.</div> : (
           <div className="table-wrap"><table>
-            <thead><tr><th>Job</th><th>Every</th><th>Last run</th><th>Result</th><th></th></tr></thead>
+            <thead><tr><th>Job</th><th>Every</th><th>Last attempt</th><th>Result</th>
+              <th>Last success</th><th>Data freshness</th><th></th></tr></thead>
             <tbody>{js.map((j) => (
               <tr key={j.name}>
                 <td><code>{j.name}</code><div className="muted small">{j.description}</div></td>
                 <td>{j.interval_minutes ? `${j.interval_minutes} min` : "manual"}</td>
                 <td>{when(j.last_run?.started_at)}</td>
                 <td>{j.last_run ? <Badge status={j.last_run.status} /> : "never"}</td>
+                {(() => {
+                  const f = freshness.find((x) => x.job_name === j.name);
+                  return (<>
+                    <td>{f?.last_success_at ? when(f.last_success_at) : "none"}</td>
+                    <td title={f?.message}>{f ? <FreshnessBadge f={f} /> : <span className="muted">–</span>}</td>
+                  </>);
+                })()}
                 <td>{can("jobs:run") && <button className="btn sm" disabled={busy !== null} onClick={() => run(j.name)}>
                   {busy === j.name ? "Running…" : "Run now"}</button>}</td>
               </tr>))}</tbody>

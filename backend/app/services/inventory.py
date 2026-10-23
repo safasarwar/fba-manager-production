@@ -1,4 +1,12 @@
-"""FBA inventory health and replenishment recommendations (read-only - nothing is ordered)."""
+"""FBA inventory health and replenishment recommendations (read-only - nothing is ordered).
+
+Reorder rule (see replenishment_decision):
+  * reorder point  = sales/day x (lead time + safety days)
+  * order-up-to    = sales/day x (lead time + safety days + target cover days)
+  * A replenishment is recommended ONLY when sellable (fulfillable) stock is at or below the
+    reorder point. Inbound units never count as sellable; they only reduce how much to order.
+  * Missing/invalid stock or no sales history -> no recommendation, with an explanation.
+"""
 
 from __future__ import annotations
 
@@ -30,11 +38,16 @@ class ReplenishmentRow:
     daily_velocity: float
     days_of_cover: float | None    # fulfillable stock only; inbound never counts as stock
     reorder_point: int
+    # Actionable quantity to order NOW: >0 only when the reorder point is reached; 0 when not
+    # needed (or inbound already covers it); None when no reliable recommendation is possible.
     recommended_order_qty: int | None
     status: str  # out_of_stock / critical / low / healthy / overstock / no_sales / unknown
     captured_at: datetime
     data_source: str
     inbound_basis: str = "reported"  # "estimated_shipped_plus_receiving" for live data
+    reorder_triggered: bool | None = None   # sellable stock <= reorder point; None = can't tell
+    order_up_to_qty: int | None = None      # target stock level, NOT an order quantity
+    recommendation_note: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -84,26 +97,69 @@ def classify(fulfillable: int | None, velocity: float, cover: float | None, s: S
     return "healthy"
 
 
+@dataclass(frozen=True)
+class ReplenishmentDecision:
+    reorder_point: int
+    order_up_to: int | None
+    triggered: bool | None
+    recommended: int | None
+    note: str
+
+
+def replenishment_decision(fulfillable: int | None, inbound: int | None, units_sold_30d: int,
+                           settings: Settings) -> ReplenishmentDecision:
+    """Apply the reorder rule to one SKU. Only fulfillable units count as sellable stock."""
+    velocity = units_sold_30d / VELOCITY_WINDOW_DAYS if units_sold_30d > 0 else 0.0
+    cover_days = settings.inventory_lead_time_days + settings.inventory_safety_days
+    reorder_point = math.ceil(velocity * cover_days)
+    if fulfillable is None or fulfillable < 0:
+        return ReplenishmentDecision(
+            reorder_point, None, None, None,
+            "Sellable (fulfillable) stock is missing or invalid, so a reliable recommendation "
+            "can't be calculated.")
+    if velocity <= 0:
+        return ReplenishmentDecision(
+            reorder_point, None, None, None,
+            f"No sales in the last {VELOCITY_WINDOW_DAYS} days, so there is no sales rate to base "
+            "a recommendation on.")
+    order_up_to = math.ceil(
+        velocity * (cover_days + settings.inventory_target_cover_days))
+    if fulfillable > reorder_point:
+        return ReplenishmentDecision(
+            reorder_point, order_up_to, False, 0,
+            f"Sellable stock ({fulfillable}) is above the reorder point ({reorder_point}); no "
+            "reorder needed yet.")
+    pipeline = inbound if inbound is not None and inbound > 0 else 0
+    qty = max(0, order_up_to - (fulfillable + pipeline))
+    inbound_text = (f" after counting {pipeline} inbound unit(s) (not sellable yet)" if pipeline
+                    else (" (inbound not reported, counted as 0)" if inbound is None else ""))
+    if qty == 0:
+        note = (f"Sellable stock ({fulfillable}) is at or below the reorder point "
+                f"({reorder_point}), but inbound units already cover the order-up-to level "
+                f"({order_up_to}).")
+    else:
+        note = (f"Sellable stock ({fulfillable}) is at or below the reorder point "
+                f"({reorder_point}). Order {qty} to reach the order-up-to level of "
+                f"{order_up_to}{inbound_text}.")
+    return ReplenishmentDecision(reorder_point, order_up_to, True, qty, note)
+
+
 def compute_replenishment(
     session: Session, settings: Settings, now: datetime | None = None
 ) -> list[ReplenishmentRow]:
     now = now or utcnow()
     sold = units_sold_by_sku(session, now - timedelta(days=VELOCITY_WINDOW_DAYS))
     products = {p.sku: p for p in session.scalars(select(Product))}
-    horizon = (settings.inventory_lead_time_days + settings.inventory_safety_days
-               + settings.inventory_target_cover_days)
     rows: list[ReplenishmentRow] = []
     for snap in latest_inventory(session):
         units = sold.get(snap.sku, 0)
         velocity = units / VELOCITY_WINDOW_DAYS
         known = snap.fulfillable is not None
         cover = round(snap.fulfillable / velocity, 1) if velocity > 0 and known else None
-        reorder_point = math.ceil(
-            velocity * (settings.inventory_lead_time_days + settings.inventory_safety_days))
-        # Reorder position = fulfillable + inbound (unknown inbound counts as none). This is the
-        # only place inbound is used; it is never added to fulfillable stock or days of cover.
-        recommended = (max(0, math.ceil(velocity * horizon) - (snap.fulfillable + (snap.inbound or 0)))
-                       if known else None)
+        decision = replenishment_decision(snap.fulfillable, snap.inbound, units, settings)
+        status = classify(snap.fulfillable, velocity, cover, settings)
+        if decision.triggered and status == "healthy":
+            status = "low"  # exactly at the reorder point: never shown as healthy
         p = products.get(snap.sku)
         rows.append(
             ReplenishmentRow(
@@ -113,9 +169,11 @@ def compute_replenishment(
                                else "reported"),
                 inbound=snap.inbound, reserved=snap.reserved, unfulfillable=snap.unfulfillable,
                 units_sold_30d=units, daily_velocity=round(velocity, 2), days_of_cover=cover,
-                reorder_point=reorder_point, recommended_order_qty=recommended,
-                status=classify(snap.fulfillable, velocity, cover, settings),
+                reorder_point=decision.reorder_point,
+                recommended_order_qty=decision.recommended, status=status,
                 captured_at=snap.captured_at, data_source=snap.data_source,
+                reorder_triggered=decision.triggered, order_up_to_qty=decision.order_up_to,
+                recommendation_note=decision.note,
             )
         )
     return rows

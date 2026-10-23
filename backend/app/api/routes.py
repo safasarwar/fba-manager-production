@@ -39,6 +39,7 @@ from app.schemas import (
 )
 from app.services import pricing as pricing_svc
 from app.services import reporting
+from app.services.freshness import data_freshness
 from app.services.inventory import compute_replenishment
 
 public_router = APIRouter(prefix="/api")
@@ -71,6 +72,8 @@ def status(c: Container = Depends(get_container), s: Session = Depends(get_sessi
         },
         "alerts": reporting.alert_counts(s),
         "last_runs": [JobRunOut.model_validate(r) for r in last_runs],
+        # Per-category freshness from the latest SUCCESSFUL sync (see services/freshness.py)
+        "freshness": [f.to_dict() for f in data_freshness(s, c.runner.registry)],
         "server_time": utcnow(),
     }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { DailySales } from "./api";
+import type { DailySales, DataFreshness } from "./api";
 
 // --- formatting ---------------------------------------------------------------------------
 
@@ -26,7 +26,10 @@ export function useApi<T>(load: () => Promise<T>, deps: unknown[] = []) {
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
   }, [run]);
-  useEffect(reload, [reload]);
+  // `deps` must re-trigger the fetch even when `load` is a stable function (e.g. api.status):
+  // useCallback returns that same function, so depending on `reload` alone never re-runs.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(reload, [reload, ...deps]);
   return { data, error, loading, reload };
 }
 
@@ -50,6 +53,7 @@ const TONES: Record<string, Tone> = {
   overstock: "serious", rejected: "serious", unconfirmed: "serious", paused: "neutral",
   critical: "critical", out_of_stock: "critical", failed: "critical", suspect: "critical", blocked: "critical",
   suppressed: "critical", Canceled: "serious", open: "warning",
+  fresh: "good", stale: "warning", partial: "warning", never_run: "serious", unknown: "warning",
 };
 const ICONS: Record<Tone, string> = { good: "✓", warning: "!", serious: "▲", critical: "✕", neutral: "•" };
 
@@ -179,4 +183,69 @@ function roundedTop(x: number, base: number, w: number, h: number, r: number) {
   r = Math.min(r, h);
   return `M${x},${base} V${base - h + r} Q${x},${base - h} ${x + r},${base - h} ` +
     `H${x + w - r} Q${x + w},${base - h} ${x + w},${base - h + r} V${base} Z`;
+}
+
+// --- data freshness -------------------------------------------------------------------------
+
+const FRESHNESS_LABEL: Record<DataFreshness["status"], string> = {
+  fresh: "fresh", stale: "stale", failed: "last sync failed", partial: "incomplete",
+  never_run: "never synced", unknown: "freshness unknown",
+};
+
+/** Relative age from the backend's own clock (age_minutes), so browser clock skew can't distort it. */
+export function ago(minutes: number | null): string {
+  if (minutes == null) return "unknown";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)} h ago`;
+  return `${Math.floor(minutes / (24 * 60))} days ago`;
+}
+
+export function FreshnessBadge({ f }: { f: DataFreshness }) {
+  return <Badge status={f.status} label={FRESHNESS_LABEL[f.status] ?? f.status} />;
+}
+
+function successText(f: DataFreshness) {
+  return f.last_success_at
+    ? `last successful sync ${ago(f.age_minutes)} (${when(f.last_success_at)})`
+    : "no successful sync recorded";
+}
+
+/** Warning listing every category that is not fresh; a quiet one-liner when all are fresh. */
+export function FreshnessPanel({ items }: { items: DataFreshness[] }) {
+  if (!items.length) return null;
+  const problems = items.filter((f) => f.status !== "fresh");
+  if (!problems.length) {
+    return <div className="freshness-ok small muted">All data synced within expected intervals.</div>;
+  }
+  return (
+    <div className="freshness-warn" role="status">
+      <strong>Some data may be out of date.</strong> Figures below reflect the last successful sync.
+      <ul>
+        {problems.map((f) => (
+          <li key={f.category}>
+            <span className="fw-label">{f.label}</span> <FreshnessBadge f={f} />{" "}
+            <span className="muted">{f.message}</span>
+            {f.last_success_at && <span className="muted small"> · {when(f.last_success_at)}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Compact per-tab line: freshness of the categories this view depends on. */
+export function FreshnessStrip({ items, categories }: { items: DataFreshness[]; categories: string[] }) {
+  const shown = categories.map((c) => items.find((f) => f.category === c))
+    .filter((f): f is DataFreshness => f !== undefined);
+  if (!shown.length) return null;
+  return (
+    <div className="freshness-strip small">
+      <span className="muted">Data freshness:</span>
+      {shown.map((f) => (
+        <span key={f.category} className="fs-item" title={f.message}>
+          {f.label} <FreshnessBadge f={f} /> <span className="muted">{successText(f)}</span>
+        </span>
+      ))}
+    </div>
+  );
 }

@@ -221,3 +221,16 @@ label.check { display: inline-flex; gap: 6px; align-items: center; font-size: 13
 .login .error-box { margin: 0; }
 .user-chip { font-size: 12px; color: var(--text-2); padding: 3px 8px; border: 1px solid var(--border);
   border-radius: 999px; white-space: nowrap; }
+
+/* --- data freshness --- */
+.freshness-warn {
+  border: 1px solid var(--warning); border-left-width: 4px; background: var(--surface);
+  border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px;
+}
+.freshness-warn ul { margin: 6px 0 0; padding-left: 18px; }
+.freshness-warn li { margin: 3px 0; }
+.freshness-warn .fw-label { font-weight: 600; }
+.freshness-ok { margin: -6px 0 12px; }
+.freshness-strip { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center;
+  margin: -8px 0 14px; }
+.freshness-strip .fs-item { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; }
