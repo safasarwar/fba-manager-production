@@ -18,3 +18,5 @@ dashboard/dist
 **/*.tsbuildinfo
 docs
 *.md
+fly.toml
+render.yaml

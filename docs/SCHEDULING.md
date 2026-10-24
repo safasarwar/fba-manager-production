@@ -46,7 +46,7 @@ Use **either** this task **or** `python -m app.cli scheduler` (the foreground lo
 Run in PowerShell as your normal user. Check the path first.
 
 ```powershell
-$cmd = "C:\Users\taj\Documents\AI_account_manager\backend\scripts\run_due.cmd"
+$cmd = "$HOME\Documents\AI_account_manager\backend\scripts\run_due.cmd"   # adjust if the project is elsewhere
 $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmd`""
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
            -RepetitionInterval (New-TimeSpan -Minutes 15)

@@ -261,11 +261,11 @@ def test_csrf_protection(app_client, seeded):
 
 
 def test_actions_are_attributed_to_the_logged_in_user(app_client, seeded):
-    login(app_client, seeded, "admin", username="taj-admin")
+    login(app_client, seeded, "admin", username="owner-admin")
     _attempt_all(app_client)
     by_action = {a.action: a.actor for a in audits(seeded) if a.action != "user_create"}
-    assert by_action == {"login": "taj-admin", "alert_acknowledge": "taj-admin",
-                         "job_run_manual": "taj-admin", "price_change": "taj-admin"}
+    assert by_action == {"login": "owner-admin", "alert_acknowledge": "owner-admin",
+                         "job_run_manual": "owner-admin", "price_change": "owner-admin"}
 
 
 # --- environment & live-mode safety --------------------------------------------------------

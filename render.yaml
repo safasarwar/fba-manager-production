@@ -1,0 +1,41 @@
+# Render Blueprint for the TEMPORARY, MOCK-LOCKED client demo (see docs/DEPLOYMENT_RENDER.md).
+# Nothing is created until someone applies this Blueprint in the Render dashboard.
+# Free plan: the disk is EPHEMERAL. Every restart, redeploy or spin-down starts from an empty
+# database, which is re-seeded with fictional data; the two accounts are re-created from the
+# BOOTSTRAP_* secrets. Never add SP_API_*, ADS_API_* or LIVE_MUTATIONS_* variables: the image is
+# mock-locked and refuses to start with them.
+services:
+  - type: web
+    name: fba-manager-demo          # becomes https://fba-manager-demo.onrender.com if available
+    runtime: docker
+    plan: free
+    region: virginia                # cannot be changed after creation
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeployTrigger: "off"        # deploy manually until the demo has been reviewed
+    numInstances: 1
+    envVars:
+      # Not secret. APP_MODE=mock, MOCK_LOCK=true, ENVIRONMENT=production and DATA_DIR=/data
+      # are already fixed in the image; repeated here so the dashboard shows them.
+      - key: APP_MODE
+        value: mock
+      - key: MOCK_LOCK
+        value: "true"
+      - key: ENVIRONMENT
+        value: production
+      - key: PORT                   # the image listens on 8080 (Render's default is 10000)
+        value: "8080"
+      # If Render gives the service a different hostname, change both of these to match it.
+      - key: ALLOWED_HOSTS
+        value: fba-manager-demo.onrender.com
+      - key: CORS_ORIGINS
+        value: https://fba-manager-demo.onrender.com
+      # Secrets: entered in the dashboard when the Blueprint is first applied, never in Git.
+      - key: BOOTSTRAP_ADMIN_USERNAME
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: BOOTSTRAP_VIEWER_USERNAME
+        sync: false
+      - key: BOOTSTRAP_VIEWER_PASSWORD
+        sync: false
