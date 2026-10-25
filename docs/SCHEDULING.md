@@ -9,16 +9,17 @@ Each job has an interval in `backend/app/jobs/definitions.py`. For example, `syn
 
 It's safe to start a pass at any time, including twice at once:
 
-* A job that's already running is skipped (`skipped_locked`), thanks to a database lock.
+* **Only one scheduler is active at a time.** The scheduler loop or a pass holds a scheduler lock in the database, separate from each job's own lock. A second loop or pass finds it held and exits with code **0** and the message "Another scheduler is already active; nothing was run." It records nothing in the run history.
+* A job that's already running is skipped (`skipped_locked`), thanks to a database lock. This now happens only when someone uses **Run now** in the dashboard while the scheduler is running that job.
 * Each pass gets an idempotency key per interval slot, so the same slot never runs twice (`skipped_duplicate`).
-* A failing or suspect job waits a full interval before it's tried again; it isn't retried every few minutes.
+* A failing or suspect job waits a full interval before it's tried again; it isn't retried every few minutes. A run left behind by a killed process counts as failed too.
 
 `backend/scripts/run_due.cmd` wraps one pass for Task Scheduler. It:
 
 * switches to `backend\` and uses the project's own `.venv` Python,
 * **forces `APP_MODE=mock`**, so switching to live mode has to be a deliberate edit,
 * writes the last pass's output to `backend\logs\run_due_last.txt`, overwriting it each time. History is kept in the rotating `backend\logs\fba.log` and in the `job_runs` table, which the dashboard's Automation tab shows.
-* exits with **0** if every due job succeeded or was skipped, and **1** if any job failed or was suspect. Task Scheduler's "Last Run Result" will show `0x1` in that case.
+* exits with **0** if every due job succeeded or was skipped, or if another scheduler was already active. It exits **1** if any job failed or was suspect (Task Scheduler's "Last Run Result" shows `0x1`), and **130** if it was stopped.
 
 Test it by hand first. From `backend\`:
 
@@ -35,11 +36,25 @@ Get-Content logs\run_due_last.txt
 | Run as | **Your user, "Run only when user is logged on"** | No stored password; the demo runs while you're logged in |
 | Privileges | Normal (not "highest") | Nothing needs admin rights |
 | If the task is already running | **Do not start a new instance** | Adds to the app's own lock |
-| Stop the task if it runs longer than | **30 minutes** | Gets rid of a hung pass; the lock expires after `JOB_LOCK_TTL_SECONDS` (15 min) |
+| Stop the task if it runs longer than | **30 minutes** | Ends a hung pass. Task Scheduler kills the process outright, so its locks expire after `JOB_LOCK_TTL_SECONDS` (3 min) and the unfinished run is then marked failed (`AbandonedRun`) |
 | Start the task as soon as possible after a missed start | On | Catches up after sleep or reboot |
 | Power | Allow start on battery, don't stop on battery | Optional, for laptops |
 
-Use **either** this task **or** `python -m app.cli scheduler` (the foreground loop), not both. Running both is safe but pointless.
+Use **either** this task **or** `python -m app.cli scheduler` (the foreground loop), not both. If both run, whichever starts first is the active scheduler. The other exits straight away without running anything.
+
+## Stopping the scheduler
+
+Shutdown is cooperative. Python can't forcibly stop a job that's already running.
+
+* **Ctrl+C or Ctrl+Break** in the scheduler's window (or **SIGTERM** on Linux and in Docker): no further job starts, and the running job is refused its next save. It ends with status **`interrupted`**:
+  * work it saved before the stop (for example, completed order pages) is kept;
+  * nothing after the stop is saved;
+  * its lock and the scheduler lock are released, and the loop exits with code 0.
+* A job that is waiting (on a rate limit, a network call, or a sleep in its own code) only notices when it next tries to save or finishes. Even if it keeps working, it can't save anything.
+* **Press Ctrl+C or Ctrl+Break again** to interrupt it immediately. The run is still recorded as `interrupted` and the locks are released (exit code 130).
+* `interrupted` runs raise no alert and don't count as an attempt: the job simply runs again when it's next due, and data freshness isn't shown as failed.
+* **Closing the window, End task, Task Scheduler's time limit, a crash, or sleep/hibernation** stop the process without any cleanup. The unfinished run stays `running` until its lock expires (`JOB_LOCK_TTL_SECONDS`, 3 minutes). The next scheduler pass, the next run of that job or the next API start then marks it failed (`AbandonedRun`) with an alert.
+* A process that wakes up after its lock was taken over can't save anything, and a scheduler that finds its ownership taken over exits with code 3.
 
 ## Registering the task (only when you decide to)
 

@@ -6,6 +6,9 @@
   run-job NAME [--key K] run one job now (exit code 1 if it failed)
   run-due                run every job whose interval has elapsed (for cron / Task Scheduler)
   scheduler              run the interval scheduler in the foreground
+                         Only one scheduler (loop or pass) is active at a time; another one
+                         exits with code 0 without running anything. Ctrl+C / Ctrl+Break /
+                         SIGTERM: stop safely (press again to interrupt the running job now).
 
 User management (passwords are prompted for, never passed as arguments):
   create-user NAME --role viewer|operator|admin [--password-stdin]
@@ -39,7 +42,7 @@ from app.auth.passwords import PasswordPolicyError
 from app.auth.service import ROLES, UserAdminError
 from app.config import get_settings
 from app.container import build_container
-from app.jobs.scheduler import run_due, run_forever
+from app.jobs.scheduler import SchedulerOwnership, install_stop_handlers, run_due, run_forever
 from app.logging_setup import configure_logging
 from app.models import JobRun
 
@@ -207,13 +210,42 @@ def main(argv: list[str] | None = None) -> int:
         r = c.runner.run(args.name, trigger="cli", idempotency_key=args.key)
         _print(_result(r))
         return 0 if r.ok else 1
-    if args.cmd == "run-due":
-        results = run_due(c.runner)
-        _print([_result(r) for r in results])
-        return 0 if all(r.ok or r.status in ("skipped_locked", "partial") for r in results) else 1
-    if args.cmd == "scheduler":
-        run_forever(c.runner, args.tick)
+    if args.cmd in ("run-due", "scheduler"):
+        return _scheduler_command(c, args)
     return 0
+
+
+EXIT_INTERRUPTED = 130  # conventional "terminated by Ctrl+C"
+
+
+def _scheduler_command(c, args) -> int:
+    install_stop_handlers(c.runner.stop_event)
+    ownership = SchedulerOwnership(c.session_factory, c.settings)
+    try:
+        if args.cmd == "scheduler":
+            outcome = run_forever(c.runner, ownership, args.tick)
+            if outcome == "not_owner":
+                print("Another scheduler is already active; nothing was run.", file=sys.stderr)
+            return 3 if outcome == "lost" else 0
+        if not ownership.acquire():
+            print("Another scheduler is already active; nothing was run.", file=sys.stderr)
+            _print([])
+            return 0
+        try:
+            results = run_due(c.runner, ownership=ownership)
+        finally:
+            ownership.release()
+        _print([_result(r) for r in results])
+        if c.runner.stop_event.is_set():
+            return EXIT_INTERRUPTED
+        return 0 if all(r.ok or r.status in ("skipped_locked", "partial") for r in results) else 1
+    except KeyboardInterrupt:
+        print("Interrupted; the running job was recorded as interrupted and its lock released.",
+              file=sys.stderr)
+        return EXIT_INTERRUPTED
+    finally:
+        ownership.release()
+        c.engine.dispose()  # closes connections cleanly (lets SQLite checkpoint its WAL)
 
 
 if __name__ == "__main__":

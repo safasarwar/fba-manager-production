@@ -72,7 +72,7 @@ Run these from `backend/` with the venv's Python:
 | `python -m app.cli seed-demo` | Runs every sync against the mock clients. Refuses in live mode. |
 | `python -m app.cli run-job sync_orders [--key K]` | Runs one job now. Exit code 1 if it failed. |
 | `python -m app.cli run-due` | One scheduler pass, meant for Windows Task Scheduler or cron |
-| `python -m app.cli scheduler` | Runs the interval scheduler in the foreground |
+| `python -m app.cli scheduler` | Runs the interval scheduler in the foreground. Only one scheduler is active at a time. Ctrl+C stops it safely; see [docs/SCHEDULING.md](docs/SCHEDULING.md) |
 
 To run passes automatically on Windows, see [docs/SCHEDULING.md](docs/SCHEDULING.md). It uses `backend\scripts\run_due.cmd`, which forces mock mode. No task is installed for you.
 
@@ -84,7 +84,7 @@ Claude Code routines run in the cloud and **cannot reach this machine or its loc
 * A live write needs all three of `LIVE_MUTATIONS_ENABLED=true`, `LIVE_MUTATIONS_ACK=I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT` and the scope (`pricing`, `ppc`, `listings`, `inventory`) listed in `LIVE_MUTATION_SCOPES`.
 * Price changes default to `dry_run=true`. Each request is checked against the floor and ceiling, the maximum % change, the margin and a rolling 24-hour limit on total movement per SKU (`PRICE_MAX_DAILY_CHANGE_PCT`, default 20%). A SKU without a valid floor, ceiling or known current price can't be changed at all. Only one change per SKU can be in progress at a time, and every request is audited, including rejected and blocked ones. A change only counts as "applied" when the integration confirms it, and the new price and its audit row are saved in one transaction.
 * Jobs get a DB lock (one run at a time), idempotency keys, transient-only retries with backoff, and a persistent run history. A failure raises an alert and a notification (log plus an optional webhook).
-  * A running job renews its lock every `JOB_LOCK_TTL_SECONDS`/3, and each of its commits checks that it still holds the lock.
+  * A running job renews its lock every `JOB_LOCK_TTL_SECONDS`/3 (default 180 s, so every minute), and each of its commits checks that it still holds the lock.
   * A run left `running` by a killed process is marked failed (`AbandonedRun`), with an alert, before the next run of that job, on each scheduler pass, and when the API starts.
   * The `cleanup_auth` job deletes sessions and login-throttle records that have been unusable for 24 hours.
 * Every API route except `/api/health` requires a login. Roles (viewer / operator / admin) are enforced by the backend. Sessions expire after 30 minutes idle or 8 hours, and every state-changing request needs the `X-FBA-Request` CSRF header. Live account changes also require two-factor authentication, which isn't built yet, so they're impossible.

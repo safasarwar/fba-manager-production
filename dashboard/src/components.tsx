@@ -48,7 +48,7 @@ type Tone = "good" | "warning" | "serious" | "critical" | "neutral";
 const TONES: Record<string, Tone> = {
   healthy: "good", succeeded: "good", active: "good", enabled: "good", applied: "good",
   resolved: "good", Shipped: "good", info: "neutral",
-  low: "warning", warning: "warning", at_risk: "warning", skipped_locked: "warning",
+  low: "warning", warning: "warning", at_risk: "warning", skipped_locked: "warning", interrupted: "warning",
   acknowledged: "neutral", proposed: "neutral", no_change: "neutral", Pending: "neutral", Unshipped: "neutral",
   overstock: "serious", rejected: "serious", unconfirmed: "serious", paused: "neutral",
   critical: "critical", out_of_stock: "critical", failed: "critical", suspect: "critical", blocked: "critical",

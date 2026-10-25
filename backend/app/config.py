@@ -120,7 +120,9 @@ class Settings(BaseSettings):
     # --- Jobs -------------------------------------------------------------------------------
     job_max_attempts: int = Field(default=3, ge=1, le=10)
     job_retry_base_seconds: float = Field(default=2.0, ge=0)
-    job_lock_ttl_seconds: int = Field(default=900, ge=30)
+    # A running job (and the active scheduler) renews its lock every TTL/3, so this only bounds
+    # how long a crashed process blocks the next run before recovery: 3 minutes.
+    job_lock_ttl_seconds: int = Field(default=180, ge=5)
 
     # --- Notifications ----------------------------------------------------------------------
     notify_webhook_url: SecretStr | None = None

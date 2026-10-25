@@ -9,6 +9,12 @@ Guarantees for every call to JobRunner.run():
   * Abandoned runs (status `running` but their lock is gone, expired or held by someone else,
     i.e. the process was killed) are marked `failed` (AbandonedRun) with an alert by
     recover_abandoned(), which runs before each run, each scheduler pass and at API start-up.
+  * Cooperative stop (stop_event, set by the scheduler's signal handler): no new attempt or retry
+    starts, and every further commit of the job is refused, so the run ends at its next commit
+    with status `interrupted` and saves nothing more. Python cannot kill a running thread; a job
+    blocked in a call keeps running until that call returns, but it can no longer save. A
+    KeyboardInterrupt (second Ctrl+C) also ends the run as `interrupted`. Interrupted runs raise
+    no alert, do not count as an attempt for scheduling or freshness, and release their lock.
   * With an idempotency key, a job that already succeeded for that key is recorded as
     `skipped_duplicate` and not executed again.
   * Each attempt runs in its own transaction; a failed attempt is rolled back completely.
@@ -51,18 +57,25 @@ from app.services.alerts import resolve_cleared, upsert_alert
 log = logging.getLogger("fba.jobs")
 
 
+class JobInterrupted(RuntimeError):
+    """A stop was requested (scheduler shutdown); the job's remaining work is not saved."""
+
+
 class LockHeartbeat:
-    """Keeps one run's lock alive and guards every commit of that run's sessions.
+    """Keeps one lock alive (a job run's, or the scheduler's) and guards commits under it.
 
     * renew(): extends the lock. A database error is logged and retried on the next beat (the
       lock is not lost yet); "no longer the owner" marks the lock as lost for good.
-    * guard(session): before each commit, verifies in the same transaction that the lock is still
-      held, so a run that lost its lock can never save work over its successor.
+    * guard(session): before each commit, refuses it if a stop was requested (JobInterrupted),
+      then verifies in the same transaction that the lock is still held (LockLostError), so a run
+      that was cancelled or lost its lock can never save work.
     """
 
     def __init__(self, sf: sessionmaker, name: str, owner: str, ttl_seconds: float,
-                 clock: Callable[[], datetime]):
+                 clock: Callable[[], datetime], cancel: threading.Event | None = None,
+                 kind: str = "job"):
         self.sf, self.name, self.owner, self.ttl, self.clock = sf, name, owner, ttl_seconds, clock
+        self.cancel, self.kind = cancel, kind
         self.lost = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -73,17 +86,21 @@ class LockHeartbeat:
         try:
             ok = locks.renew(self.sf, self.name, self.owner, self.clock(), self.ttl)
         except SQLAlchemyError as e:
-            log.warning("job=%s lock renewal failed (%s); retrying on the next beat", self.name, e)
+            log.warning("%s=%s lock renewal failed (%s); retrying on the next beat", self.kind,
+                        self.name, e)
             return False
         if not ok:
             self.lost = True
-            log.error("job=%s LOST its lock (expired and taken over, or recovered as abandoned); "
-                      "nothing more from this run will be saved", self.name)
+            log.error("%s=%s LOST its lock (expired and taken over, or recovered as abandoned)",
+                      self.kind, self.name)
         return ok
 
     def guard(self, session: Session) -> None:
         @event.listens_for(session, "before_commit")
         def _verify(s):
+            if self.cancel is not None and self.cancel.is_set():
+                raise JobInterrupted(f"Stop requested: '{self.name}' was interrupted before this "
+                                     "commit; nothing from it was saved")
             try:
                 locks.verify_held(s, self.name, self.owner, self.clock())
             except LockLostError:
@@ -95,7 +112,7 @@ class LockHeartbeat:
             while not self._stop.wait(interval_seconds):
                 if not self.renew() and self.lost:
                     return
-        self._thread = threading.Thread(target=beat, name=f"lock-heartbeat-{self.name}",
+        self._thread = threading.Thread(target=beat, name=f"{self.kind}-heartbeat-{self.name}",
                                         daemon=True)
         self._thread.start()
 
@@ -156,6 +173,7 @@ class JobRunner:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], datetime] = utcnow,
         heartbeat_seconds: float | None = None,
+        stop_event: threading.Event | None = None,
     ):
         self.sf = session_factory
         self.settings = settings
@@ -164,6 +182,8 @@ class JobRunner:
         self.registry = registry
         self._sleep = sleep
         self.now = clock
+        # Set by the scheduler's signal handler to stop cooperatively; never set in the API.
+        self.stop_event = stop_event or threading.Event()
         # Renew three times per TTL, so two missed beats still leave the lock valid. <= 0
         # disables the thread (tests then renew explicitly through ctx.lock).
         self.heartbeat_seconds = (settings.job_lock_ttl_seconds / 3 if heartbeat_seconds is None
@@ -281,7 +301,7 @@ class JobRunner:
             run_id = run.id
 
         heartbeat = LockHeartbeat(self.sf, job.name, owner, self.settings.job_lock_ttl_seconds,
-                                  self.now)
+                                  self.now, cancel=self.stop_event)
         if self.heartbeat_seconds > 0:
             heartbeat.start(self.heartbeat_seconds)
         t0 = time.monotonic()
@@ -291,6 +311,10 @@ class JobRunner:
             for attempt in range(1, self.settings.job_max_attempts + 1):
                 if heartbeat.lost:  # never start (or retry) work under a lost lock
                     error = LockLostError(f"Lock '{job.name}' was lost; not retrying")
+                    break
+                if self.stop_event.is_set():  # never start (or retry) work after a stop request
+                    status, error = "interrupted", JobInterrupted(
+                        f"Stop requested before attempt {attempt} of '{job.name}' started")
                     break
                 with self.sf() as s:
                     heartbeat.guard(s)
@@ -310,6 +334,10 @@ class JobRunner:
                         s.rollback()
                         status, error = "suspect", e
                         break
+                    except JobInterrupted as e:  # stop requested: this commit was refused
+                        s.rollback()
+                        status, error = "interrupted", e
+                        break
                     except TransientIntegrationError as e:
                         s.rollback()
                         error = e
@@ -327,7 +355,7 @@ class JobRunner:
                         error = e
                         break
         except BaseException as e:  # interrupted (Ctrl+C / shutdown): still persist the outcome
-            error = e
+            status, error = "interrupted", e
             raise
         finally:
             heartbeat.stop()
@@ -340,7 +368,10 @@ class JobRunner:
                       "(%s) was not recorded", job.name, run_id, status)
             return JobRunResult(run_id, job.name, "failed", attempt, "AbandonedRun",
                                 "Run was recovered as abandoned after losing its lock", None)
-        if status == "failed":
+        if status == "interrupted":
+            log.warning("job=%s run=%d interrupted (stop requested); nothing more was saved and "
+                        "it will run again when next due", job.name, run_id)
+        elif status == "failed":
             self._on_failure(job, run_id, attempt, error)
         elif status == "suspect":
             self._on_suspect(job, run_id, error)

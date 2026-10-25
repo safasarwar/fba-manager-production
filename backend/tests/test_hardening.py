@@ -63,7 +63,7 @@ def test_lock_released_after_failure_and_interrupt(container):
     with container.session_factory() as s:
         assert s.scalar(select(func.count()).select_from(JobLock)) == 0
         run = s.scalar(select(JobRun).where(JobRun.job_name == "intr"))
-        assert run.status == "failed" and run.finished_at is not None  # never left "running"
+        assert run.status == "interrupted" and run.finished_at is not None  # not "running"
 
 
 class _BrokenHttp:
