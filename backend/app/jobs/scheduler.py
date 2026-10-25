@@ -37,6 +37,7 @@ def bucket_key(job: JobDefinition, now: datetime) -> str:
 
 def run_due(runner: JobRunner, now: datetime | None = None) -> list[JobRunResult]:
     now = now or utcnow()
+    runner.recover_abandoned()  # close runs left `running` by a killed process first
     with runner.sf() as s:
         due = [j for j in runner.registry.values() if is_due(s, j, now)]
     return [runner.run(j.name, trigger="scheduler", idempotency_key=bucket_key(j, now))

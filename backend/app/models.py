@@ -279,10 +279,15 @@ class JobRun(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     result: Mapped[dict | None] = mapped_column(JSON)
     mode: Mapped[str] = mapped_column(String(8))
+    # Owner token of the job_locks row this run holds. A `running` run whose lock is gone,
+    # expired or owned by someone else was abandoned (process killed) - see
+    # JobRunner.recover_abandoned.
+    lock_owner: Mapped[str | None] = mapped_column(String(64))
 
 
 class JobLock(Base):
-    """One row per running job. The primary key makes concurrent acquisition impossible."""
+    """One row per running job (or per-SKU price change). The primary key makes concurrent
+    acquisition impossible; the holder renews `expires_at` while it works (app/locks.py)."""
 
     __tablename__ = "job_locks"
     job_name: Mapped[str] = mapped_column(String(64), primary_key=True)

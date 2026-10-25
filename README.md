@@ -82,9 +82,13 @@ Claude Code routines run in the cloud and **cannot reach this machine or its loc
 
 * `APP_MODE=mock` (default) or `live`. Each mode uses its own database file, and each database is pinned to the mode that created it. Live mode never falls back to mock data.
 * A live write needs all three of `LIVE_MUTATIONS_ENABLED=true`, `LIVE_MUTATIONS_ACK=I_UNDERSTAND_THIS_CHANGES_THE_LIVE_AMAZON_ACCOUNT` and the scope (`pricing`, `ppc`, `listings`, `inventory`) listed in `LIVE_MUTATION_SCOPES`.
-* Price changes default to `dry_run=true`. Each request is checked against the floor and ceiling, the maximum % change and the margin, and every request is audited, including rejected and blocked ones. A change only counts as "applied" when the integration confirms it.
+* Price changes default to `dry_run=true`. Each request is checked against the floor and ceiling, the maximum % change, the margin and a rolling 24-hour limit on total movement per SKU (`PRICE_MAX_DAILY_CHANGE_PCT`, default 20%). A SKU without a valid floor, ceiling or known current price can't be changed at all. Only one change per SKU can be in progress at a time, and every request is audited, including rejected and blocked ones. A change only counts as "applied" when the integration confirms it, and the new price and its audit row are saved in one transaction.
 * Jobs get a DB lock (one run at a time), idempotency keys, transient-only retries with backoff, and a persistent run history. A failure raises an alert and a notification (log plus an optional webhook).
+  * A running job renews its lock every `JOB_LOCK_TTL_SECONDS`/3, and each of its commits checks that it still holds the lock.
+  * A run left `running` by a killed process is marked failed (`AbandonedRun`), with an alert, before the next run of that job, on each scheduler pass, and when the API starts.
+  * The `cleanup_auth` job deletes sessions and login-throttle records that have been unusable for 24 hours.
 * Every API route except `/api/health` requires a login. Roles (viewer / operator / admin) are enforced by the backend. Sessions expire after 30 minutes idle or 8 hours, and every state-changing request needs the `X-FBA-Request` CSRF header. Live account changes also require two-factor authentication, which isn't built yet, so they're impossible.
+* Responses carry a strict Content-Security-Policy (same-origin only, no framing), `X-Frame-Options: DENY`, `nosniff`, a Referrer-Policy and a Permissions-Policy. HSTS is added only when `ENVIRONMENT=production`, which is served over HTTPS.
 * Credentials come from environment variables only. `.env` is git-ignored, and secrets are never logged or returned by the API.
 
 ## Going live (later phases, not yet possible)

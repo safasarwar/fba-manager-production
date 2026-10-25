@@ -24,10 +24,23 @@ from app.integrations.base import (
 )
 from app.logging_setup import configure_logging
 from app.safety import MutationBlocked
-from app.services.pricing import PriceValidationError, UnconfirmedMutation
+from app.services.pricing import PriceChangeConflict, PriceValidationError, UnconfirmedMutation
 
 log = logging.getLogger("fba.api")
 
+# The built dashboard loads only its own /assets/*.js and *.css and calls /api on the same origin:
+# no inline scripts, external fonts, CDNs or data: images. React's style={{...}} props are set
+# through the CSSOM, which style-src does not restrict.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self'",
+    "font-src 'self'", "connect-src 'self'", "object-src 'none'", "base-uri 'none'",
+    "form-action 'self'", "frame-ancestors 'none'",
+])
+PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+HSTS = "max-age=31536000"  # production only: it is served over HTTPS (Secure cookies require it)
+# FastAPI's interactive docs (development only by default) load Swagger/ReDoc from a CDN with
+# inline scripts, so they cannot run under the policy above.
+DOCS_PATHS = ("/docs", "/docs/oauth2-redirect", "/redoc")
 
 
 def create_app(settings: Settings | None = None, container: Container | None = None) -> FastAPI:
@@ -40,6 +53,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         log.info("Starting FBA manager v%s in %s mode (db=%s, environment=%s, mock_locked=%s)",
                  __version__, settings.app_mode.value.upper(), settings.resolved_database_url,
                  settings.environment.value, settings.mock_locked)
+        container.runner.recover_abandoned()  # runs left `running` by a killed process
         if settings.is_mock and settings.mock_auto_seed and container.is_empty():
             log.info("Mock database is empty - seeding fictional demo data")
             container.seed_mock_data(trigger="auto_seed")
@@ -73,8 +87,15 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     async def data_mode_header(request: Request, call_next):
         response = await call_next(request)
         response.headers["X-Data-Mode"] = settings.app_mode.value
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
+        h = response.headers
+        h.setdefault("X-Content-Type-Options", "nosniff")
+        h.setdefault("Referrer-Policy", "same-origin")
+        h.setdefault("X-Frame-Options", "DENY")
+        h.setdefault("Permissions-Policy", PERMISSIONS_POLICY)
+        if not (docs and request.url.path in DOCS_PATHS):
+            h.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        if settings.is_production:
+            h.setdefault("Strict-Transport-Security", HSTS)
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
@@ -86,6 +107,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     @app.exception_handler(MutationBlocked)
     async def _blocked(_r, e: MutationBlocked):
         return err(403, "mutation_blocked", e)
+
+    @app.exception_handler(PriceChangeConflict)
+    async def _conflict(_r, e):
+        return err(409, "price_change_conflict", e)
 
     @app.exception_handler(PriceValidationError)
     async def _invalid(_r, e):

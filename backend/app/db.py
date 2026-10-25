@@ -71,12 +71,21 @@ class SchemaTooNewError(RuntimeError):
     """The database was migrated by a newer release than this code (e.g. after a rollback)."""
 
 
+def _add_column(table: str, column: str, ddl_type: str) -> Callable[[Connection], None]:
+    def migrate(conn: Connection) -> None:
+        if column not in {c["name"] for c in inspect(conn).get_columns(table)}:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
+    return migrate
+
+
 # Ordered schema migrations: (version, description, fn(connection)). Version 1 is the baseline
 # schema created by `create_all` up to release 0.1.x. To change the schema later: append
 # (N, "...", fn) where fn issues ALTER TABLE / data fixes against an EXISTING database; new
 # databases get the latest schema from create_all and are stamped with the latest version.
 MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "baseline schema (release 0.1.x)", lambda conn: None),
+    (2, "job_runs.lock_owner (abandoned-run recovery)",
+     _add_column("job_runs", "lock_owner", "VARCHAR(64)")),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 

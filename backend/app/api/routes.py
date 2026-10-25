@@ -158,7 +158,7 @@ def pricing(s: Session = Depends(get_session)):
 @router.post("/pricing/{sku}/price-change", response_model=PriceChangeOut)
 def price_change(sku: str, body: PriceChangeIn, c: Container = Depends(get_container),
                  user: AuthContext = Depends(require("pricing:propose"))):
-    """Guarded price change. Defaults to dry_run=true. Errors map to 403/404/422/501/502.
+    """Guarded price change. Defaults to dry_run=true. Errors map to 403/404/409/422/501/502.
     Dry runs need 'pricing:propose' (operator, admin); applying needs 'pricing:apply' (admin)."""
     if not body.dry_run and not has_permission(user.role, "pricing:apply"):
         raise HTTPException(403, f"Role '{user.role}' is not allowed to do 'pricing:apply'")

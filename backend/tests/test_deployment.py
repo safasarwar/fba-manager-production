@@ -201,19 +201,21 @@ def test_new_database_is_stamped_with_latest_schema(container):
 
 def test_pending_migration_backs_up_then_applies(tmp_path, monkeypatch):
     s = make_settings(tmp_path)
-    build_container(s).engine.dispose()                       # existing DB at version 1
+    build_container(s).engine.dispose()                       # existing DB at the latest version
+    cur = db_module.LATEST_SCHEMA_VERSION
+    nxt = cur + 1
     migrations = db_module.MIGRATIONS + [
-        (2, "add products.note", lambda conn: conn.execute(text(
+        (nxt, "add products.note", lambda conn: conn.execute(text(
             "alter table products add column note varchar(50)")))]
     monkeypatch.setattr(db_module, "MIGRATIONS", migrations)
-    monkeypatch.setattr(db_module, "LATEST_SCHEMA_VERSION", 2)
+    monkeypatch.setattr(db_module, "LATEST_SCHEMA_VERSION", nxt)
     c = build_container(s)
-    assert _meta(c, "schema_version") == "2"
+    assert _meta(c, "schema_version") == str(nxt)
     with c.engine.connect() as conn:
         cols = {r[1] for r in conn.execute(text("pragma table_info(products)"))}
     assert "note" in cols
-    backups = list(s.resolved_backup_dir.glob("*pre-migration-v1-to-v2*.db"))
-    assert len(backups) == 1 and inspect(backups[0])["schema_version"] == "1"
+    backups = list(s.resolved_backup_dir.glob(f"*pre-migration-v{cur}-to-v{nxt}*.db"))
+    assert len(backups) == 1 and inspect(backups[0])["schema_version"] == str(cur)
     c.engine.dispose()
 
 
@@ -235,8 +237,10 @@ def test_pre_versioning_database_is_treated_as_baseline(tmp_path):
         db.delete(db.get(AppMeta, "schema_version"))
         db.commit()
     c.engine.dispose()
-    c2 = build_container(s)
-    assert _meta(c2, "schema_version") == "1"
+    c2 = build_container(s)   # stamped as baseline v1, then migrated (with a backup) to latest
+    assert _meta(c2, "schema_version") == str(db_module.LATEST_SCHEMA_VERSION)
+    backups = list(s.resolved_backup_dir.glob("*pre-migration-v1-to-*.db"))
+    assert len(backups) == 1 and inspect(backups[0])["schema_version"] == "1"
     c2.engine.dispose()
 
 

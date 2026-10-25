@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from sqlalchemy import func, insert, select, update
 
+from app.auth.service import purge_auth_records
 from app.db import utcnow
 from app.jobs.runner import JobContext, JobDefinition
 from app.jobs.sanity import require_nonempty
@@ -245,6 +246,11 @@ def sync_ppc(ctx: JobContext) -> dict:
             "high_acos_alerts": len(active), "resolved_alerts": resolved}
 
 
+def cleanup_auth(ctx: JobContext) -> dict:
+    """Housekeeping only (local tables, never Amazon): bounded, safe to repeat."""
+    return purge_auth_records(ctx.session, ctx.settings, utcnow())
+
+
 JOBS: dict[str, JobDefinition] = {
     j.name: j
     for j in [
@@ -259,9 +265,11 @@ JOBS: dict[str, JobDefinition] = {
                       check_account_health, interval_minutes=360),
         JobDefinition("sync_ppc", "Pull campaigns + daily metrics, ACoS alerts", sync_ppc,
                       interval_minutes=360),
+        JobDefinition("cleanup_auth", "Delete expired sessions and stale login throttles",
+                      cleanup_auth, interval_minutes=60),
     ]
 }
 
 # Order matters: catalog before inventory/pricing, orders before inventory (velocity).
 SEED_ORDER = ["sync_catalog", "sync_orders", "sync_inventory", "sync_pricing",
-              "check_account_health", "sync_ppc"]
+              "check_account_health", "sync_ppc", "cleanup_auth"]

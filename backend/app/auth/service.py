@@ -10,8 +10,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select, update
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.audit import record_audit
 from app.auth.passwords import (
@@ -41,6 +43,10 @@ PERMISSIONS: dict[str, frozenset[str]] = {
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 LAST_SEEN_WRITE_INTERVAL = timedelta(seconds=60)  # avoid a DB write on every request
 IP_LIMIT_FACTOR = 4
+# Cleanup removes a session or throttle row only once it has been unusable / irrelevant for this
+# long, so it can never race with a login or session check deciding about the same row.
+CLEANUP_GRACE = timedelta(hours=24)
+CLEANUP_BATCH = 1000
 
 
 def has_permission(role: str, permission: str) -> bool:
@@ -215,8 +221,16 @@ class AuthService:
             usable = user is not None and user.is_active
             ok = verify_password(user.password_hash if usable else None, password)
             if not ok:
-                locked = self._record_failure(s, keys, now)
-                s.commit()
+                try:
+                    locked = self._record_failure(s, keys, now)
+                    s.commit()
+                except (StaleDataError, IntegrityError):
+                    # The same counter row changed concurrently (another failed login created it,
+                    # or cleanup removed an expired one): count this failure again on fresh rows.
+                    s.rollback()
+                    with self.sf() as retry:
+                        locked = self._record_failure(retry, keys, now)
+                        retry.commit()
                 reason = "unknown_user" if user is None else (
                     "inactive" if not user.is_active else "bad_password")
                 self._audit("login", "failed", actor="anonymous", username=name,
@@ -252,15 +266,20 @@ class AuthService:
             if sess is None or sess.revoked_at is not None:
                 return None
             idle_limit = sess.last_seen_at + timedelta(minutes=self.settings.session_idle_minutes)
+            # Statement-level writes: if cleanup removed the row meanwhile, 0 rows change and
+            # the answer stays the same (an expired session is refused either way).
             if now >= sess.expires_at or now >= idle_limit:
-                sess.revoked_at = now
+                s.execute(update(UserSession).where(UserSession.id == sess.id,
+                                                    UserSession.revoked_at.is_(None))
+                          .values(revoked_at=now).execution_options(synchronize_session=False))
                 s.commit()
                 return None
             user = s.get(User, sess.user_id)
             if user is None or not user.is_active:
                 return None
             if now - sess.last_seen_at >= LAST_SEEN_WRITE_INTERVAL:
-                sess.last_seen_at = now
+                s.execute(update(UserSession).where(UserSession.id == sess.id)
+                          .values(last_seen_at=now).execution_options(synchronize_session=False))
                 s.commit()
             return AuthContext(user.id, user.username, user.role, sess.id, mfa_verified=False)
 
@@ -272,3 +291,46 @@ class AuthService:
                 s.commit()
         self._audit("logout", "succeeded", actor=ctx.username, username=ctx.username,
                     session_id=ctx.session_id)
+
+    # --- housekeeping ----------------------------------------------------------------------
+
+    def cleanup(self, *, limit: int = CLEANUP_BATCH) -> dict:
+        with self.sf() as s:
+            result = purge_auth_records(s, self.settings, self.now(), limit=limit)
+            s.commit()
+        return result
+
+
+def purge_auth_records(session: Session, settings: Settings, now: datetime, *,
+                       limit: int = CLEANUP_BATCH) -> dict:
+    """Delete (in the caller's transaction, at most `limit` rows of each kind):
+
+    * sessions that have been unusable for CLEANUP_GRACE: revoked, past their absolute expiry,
+      or idle-expired. An active session matches none of these, whatever the timing.
+    * throttle rows whose failure window ended and whose lockout (if any) ended at least
+      CLEANUP_GRACE ago. Such a row no longer affects any login: the next failure would reset it.
+
+    Safe to repeat; `more_remaining` says whether another pass has work left."""
+    cutoff = now - CLEANUP_GRACE
+    idle = timedelta(minutes=settings.session_idle_minutes)
+    window = timedelta(minutes=settings.login_window_minutes)
+    dead_session = or_(UserSession.revoked_at <= cutoff, UserSession.expires_at <= cutoff,
+                       UserSession.last_seen_at <= cutoff - idle)
+    stale_throttle = and_(LoginThrottle.window_started_at <= cutoff - window,
+                          or_(LoginThrottle.locked_until.is_(None),
+                              LoginThrottle.locked_until <= cutoff))
+
+    ids = session.scalars(select(UserSession.id).where(dead_session)
+                          .order_by(UserSession.id).limit(limit)).all()
+    keys = session.scalars(select(LoginThrottle.key).where(stale_throttle)
+                           .order_by(LoginThrottle.key).limit(limit)).all()
+    sessions = throttles = 0
+    if ids:  # re-checked in the DELETE itself, so nothing that became active is removed
+        sessions = session.execute(delete(UserSession).where(UserSession.id.in_(ids), dead_session)
+                                   .execution_options(synchronize_session=False)).rowcount
+    if keys:
+        throttles = session.execute(delete(LoginThrottle).where(LoginThrottle.key.in_(keys),
+                                                                stale_throttle)
+                                    .execution_options(synchronize_session=False)).rowcount
+    return {"sessions_deleted": sessions, "throttle_rows_deleted": throttles,
+            "more_remaining": len(ids) == limit or len(keys) == limit}

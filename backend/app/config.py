@@ -109,6 +109,9 @@ class Settings(BaseSettings):
 
     # --- Business guardrails ----------------------------------------------------------------
     price_max_change_pct: float = Field(default=10.0, gt=0, le=50)
+    # Sum of the absolute % moves of one SKU's applied price changes in any rolling 24 h,
+    # including the requested one (stops a ladder of small steps and oscillation).
+    price_max_daily_change_pct: float = Field(default=20.0, gt=0, le=100)
     inventory_lead_time_days: int = Field(default=30, ge=1)
     inventory_safety_days: int = Field(default=14, ge=0)
     inventory_target_cover_days: int = Field(default=60, ge=1)
@@ -266,6 +269,7 @@ class Settings(BaseSettings):
             "live_mutations_armed": self.live_mutations_armed,
             "live_mutation_scopes": sorted(self.live_mutation_scope_set),
             "price_max_change_pct": self.price_max_change_pct,
+            "price_max_daily_change_pct": self.price_max_daily_change_pct,
             "sp_api_configured": all(
                 [self.sp_api_lwa_client_id, self.sp_api_lwa_client_secret, self.sp_api_refresh_token]
             ),
