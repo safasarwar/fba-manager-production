@@ -240,9 +240,12 @@ class AuthService:
                                 minutes=self.settings.login_lockout_minutes)
                 raise LoginFailed("Invalid username or password.")
 
+            # Hash first: argon2 is deliberately slow, and the DELETE below takes SQLite's write
+            # lock until commit - other writers must not wait for the hashing.
+            upgraded = hash_password(password) if needs_rehash(user.password_hash) else None
             s.execute(delete(LoginThrottle).where(LoginThrottle.key == keys[0]))
-            if needs_rehash(user.password_hash):
-                user.password_hash = hash_password(password)
+            if upgraded is not None:
+                user.password_hash = upgraded
             token = secrets.token_urlsafe(32)
             sess = UserSession(
                 token_hash=_token_hash(token), user_id=user.id, created_at=now, last_seen_at=now,

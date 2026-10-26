@@ -89,6 +89,11 @@ Claude Code routines run in the cloud and **cannot reach this machine or its loc
   * Each job has a maximum runtime and a stall limit. A run that goes past either is recorded as failed (`JobTimedOut`), with an alert, and can't save anything from then on. Its lock is left to expire so the next run can start. See [docs/SCHEDULING.md](docs/SCHEDULING.md).
   * The `cleanup_auth` job deletes sessions and login-throttle records that have been unusable for 24 hours.
 * Amazon SP-API rate limits are shared by every process that uses the database: the API server, the scheduler and `sp-api-check`. A 429 blocks that operation for all of them. If the shared state can't be checked, nothing is sent. Details are in [docs/SP_API_SYNC_RECOVERY.md](docs/SP_API_SYNC_RECOVERY.md).
+* **Database safety.** SQLite allows one writer at a time, so write transactions are kept short:
+  * A job may not call Amazon, or reach a checkpoint, while holding uncommitted changes. It fails with `WriteTransactionHeld` and nothing is sent.
+  * A writer waits at most 15 s for another one. A job that times out on this fails with `DatabaseBusy`, is rolled back, and isn't retried in that run.
+  * Schema creation and each migration run in a single transaction (`BEGIN IMMEDIATE`). A failed migration is rolled back completely and the error names its pre-migration backup. Several processes starting at once queue rather than race.
+  * A confirmed price change never overwrites a stored price that changed while Amazon was being updated.
 * Every API route except `/api/health` requires a login. Roles (viewer / operator / admin) are enforced by the backend. Sessions expire after 30 minutes idle or 8 hours, and every state-changing request needs the `X-FBA-Request` CSRF header. Live account changes also require two-factor authentication, which isn't built yet, so they're impossible.
 * Responses carry a strict Content-Security-Policy (same-origin only, no framing), `X-Frame-Options: DENY`, `nosniff`, a Referrer-Policy and a Permissions-Policy. HSTS is added only when `ENVIRONMENT=production`, which is served over HTTPS.
 * Credentials come from environment variables only. `.env` is git-ignored, and secrets are never logged or returned by the API.

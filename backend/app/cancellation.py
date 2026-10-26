@@ -1,9 +1,11 @@
 """Cooperative cancellation for code that runs inside a job but cannot see the job's context,
 such as the SP-API client waiting for a shared rate-limit slot.
 
-The job runner binds the run's check (stop requested, watchdog timeout, lock lost - see
-LockHeartbeat.check) while the job function runs. Long waits call check() so the wait ends
-with that exception instead of sleeping on. Outside a job nothing is bound and check() is a no-op.
+The job runner binds the run's check while the job function runs: stop requested, watchdog
+timeout, lock lost (LockHeartbeat.check), and no open database write transaction
+(require_no_write_lock). The SP-API client calls check() before every request and during its
+rate-limit waits, so a wait ends with that exception instead of sleeping on, and no request is
+ever sent while the job holds SQLite's write lock. Outside a job check() is a no-op.
 """
 
 from __future__ import annotations

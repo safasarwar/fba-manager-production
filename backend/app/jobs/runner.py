@@ -22,6 +22,13 @@ Guarantees for every call to JobRunner.run():
     (so it expires and the next run can start), and from then on every checkpoint and commit
     of that run is refused. Nothing kills the thread: a call already in flight finishes or
     times out on its own (HTTP timeout, SQLite busy timeout), then the job can save nothing.
+  * Short write transactions: SQLite holds its single write lock from a transaction's first
+    INSERT/UPDATE/DELETE until commit. Before every external call (each SP-API request, via
+    app/cancellation.py, and each ctx.checkpoint()) the run's session must have no open write
+    transaction, otherwise the job fails with WriteTransactionHeld instead of blocking every
+    other writer (heartbeats, logins, the shared rate limiter) for the length of the call.
+  * SQLite lock contention (another process held the write lock longer than the busy timeout)
+    fails the attempt as DatabaseBusy - rolled back, not retried in this run.
   * With an idempotency key, a job that already succeeded for that key is recorded as
     `skipped_duplicate` and not executed again.
   * Each attempt runs in its own transaction; a failed attempt is rolled back completely.
@@ -46,7 +53,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, event, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import cancellation, locks
@@ -70,6 +77,42 @@ class JobInterrupted(RuntimeError):
 
 class JobTimedOut(RuntimeError):
     """The watchdog cancelled the run (maximum runtime or no progress); nothing more is saved."""
+
+
+class WriteTransactionHeld(RuntimeError):
+    """A job tried to make an external call (or reach a checkpoint) while its session held the
+    SQLite write lock. A programming error: commit before calling out. Nothing was sent."""
+
+
+class DatabaseBusy(RuntimeError):
+    """SQLite stayed locked by another writer for longer than the busy timeout."""
+
+
+def holds_write_lock(session: Session) -> bool:
+    """True if `session` has an open SQLite write transaction (pysqlite begins one at the first
+    INSERT/UPDATE/DELETE; plain reads never do)."""
+    if not session.in_transaction():
+        return False
+    dbapi = session.connection().connection.dbapi_connection
+    return bool(getattr(dbapi, "in_transaction", False))
+
+
+def require_no_write_lock(session: Session, what: str) -> None:
+    if holds_write_lock(session):
+        raise WriteTransactionHeld(
+            f"{what} while this job's database session holds the write lock (uncommitted "
+            "changes). Commit first; holding the lock would block every other writer. Nothing "
+            "was sent.")
+
+
+def _classify(error: Exception) -> Exception:
+    """SQLite 'database is locked' / 'busy' becomes DatabaseBusy with a clear message."""
+    text = str(getattr(error, "orig", error)).lower()
+    if isinstance(error, OperationalError) and ("locked" in text or "busy" in text):
+        return DatabaseBusy("The database was locked by another writer for longer than the "
+                            f"busy timeout ({getattr(error, 'orig', error)}); this attempt was "
+                            "rolled back and nothing from it was saved")
+    return error
 
 
 # Longest a single LEGITIMATE external call may take with the client's own retries, so a job
@@ -225,10 +268,11 @@ class JobContext:
 
     def checkpoint(self) -> None:
         """Call before each external call or unit of work (e.g. every page). Raises
-        JobInterrupted / JobTimedOut / LockLostError if the run must stop; otherwise records
-        progress for the watchdog."""
+        JobInterrupted / JobTimedOut / LockLostError if the run must stop, WriteTransactionHeld
+        if uncommitted writes hold the database write lock; otherwise records progress."""
         if self.lock is not None:
             self.lock.checkpoint()
+        require_no_write_lock(self.session, "Checkpoint reached")
 
 
 @dataclass(frozen=True)
@@ -438,9 +482,14 @@ class JobRunner:
                     ctx = JobContext(s, self.sf, self.settings, self.clients, run_id, attempt,
                                      log.getChild(job.name), heartbeat)
                     try:
-                        # Long waits deep inside the job (e.g. for a shared rate-limit slot) end
-                        # with this run's stop / timeout / lost-lock error (app/cancellation.py).
-                        with cancellation.bound(heartbeat.check):
+                        # Checked before every SP-API request and during its rate-limit waits
+                        # (app/cancellation.py): the run must not be stopped / timed out / have
+                        # lost its lock, and must not hold the database write lock.
+                        def before_external_call(s=s):
+                            heartbeat.check()
+                            require_no_write_lock(s, "An external call was attempted")
+
+                        with cancellation.bound(before_external_call):
                             result = job.func(ctx)
                         s.commit()
                         status, error = "succeeded", None
@@ -472,7 +521,7 @@ class JobRunner:
                             self._sleep(delay)
                     except Exception as e:  # noqa: BLE001 - recorded and reported below
                         s.rollback()
-                        error = e
+                        error = _classify(e)
                         break
         except BaseException as e:  # interrupted (Ctrl+C / shutdown): still persist the outcome
             status, error = "interrupted", e

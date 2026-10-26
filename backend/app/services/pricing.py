@@ -13,18 +13,21 @@ Every price change request produces exactly one audit row, whatever the outcome:
 Guardrails fail closed: a SKU without a valid floor, ceiling or known current price cannot be
 changed. A non-dry-run change holds a per-SKU claim (an expiring lock in job_locks) from final
 validation until it is recorded, so two concurrent requests can never both validate against the
-same price or both use up the same daily allowance.
+same price or both use up the same daily allowance. The claim is renewed while the
+integration call is in flight, no database transaction is open during that call, and the final
+save is a compare-and-set that never overwrites a stored price that changed meanwhile.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import locks
@@ -32,8 +35,11 @@ from app.audit import add_audit, log_audit, record_audit
 from app.config import Settings
 from app.db import utcnow
 from app.integrations.base import IntegrationError, SellingPartnerApi
+from app.jobs.runner import LockHeartbeat
 from app.models import AuditLog, PriceSnapshot, Product
 from app.safety import MutationBlocked, check_live_actor, check_mutation_allowed
+
+log = logging.getLogger("fba.pricing")
 
 DAILY_WINDOW = timedelta(hours=24)
 CLAIM_TTL_SECONDS = 300  # longer than any single price-update call; expires if the process dies
@@ -213,6 +219,11 @@ def change_price(
         msg = f"Another price change for {sku} is in progress; try again shortly"
         audit("rejected", old, error=msg)
         raise PriceChangeConflict(msg)
+    # Keep the claim alive while waiting on the integration (it would otherwise expire after
+    # CLAIM_TTL_SECONDS and let a second request validate against the same, stale price).
+    keeper = LockHeartbeat(session_factory, claim, owner, CLAIM_TTL_SECONDS, utcnow,
+                           kind="price_change")
+    keeper.start(CLAIM_TTL_SECONDS / 3)
     try:
         # Re-check under the claim: nothing else can change this SKU's price through this
         # workflow now, and a change that finished in the meantime is seen.
@@ -224,6 +235,10 @@ def change_price(
                 audit("rejected", product.current_price, error=msg)
                 raise PriceChangeConflict(msg)
             check(session, product)
+        if keeper.lost:  # (no database transaction is open from here until the final save)
+            msg = f"The price-change claim for {sku} was lost; nothing was sent"
+            audit("rejected", old, error=msg)
+            raise PriceChangeConflict(msg)
 
         try:
             result = get_sp_api().update_price(sku, new_price)
@@ -237,13 +252,26 @@ def change_price(
                 f"Price change for {sku} was not confirmed (audit #{aid}): {result.message}")
 
         with session_factory() as session:  # the confirmed price and its audit row: one commit
-            product = _load_sellable(session, sku)
-            product.current_price = new_price
+            # Compare-and-set: never overwrite a stored price that changed meanwhile (e.g. a
+            # catalog sync, or a request that ran after this claim was somehow lost).
+            n = session.execute(update(Product)
+                                .where(Product.id == product_id, Product.current_price == old)
+                                .values(current_price=new_price)
+                                .execution_options(synchronize_session=False)).rowcount
+            extra = {} if n == 1 else {
+                "local_price_updated": False,
+                "note": "the stored price changed while the integration was being updated; it "
+                        "was not overwritten - the next catalog sync reconciles it"}
             row = add_audit(session, **fields("applied", old, request_id=result.request_id,
-                                              message=result.message, is_mock=result.is_mock))
+                                              message=result.message, is_mock=result.is_mock,
+                                              **extra))
             session.commit()
             log_audit(row)
+        if n != 1:
+            log.warning("price change for %s confirmed, but the stored price had changed "
+                        "meanwhile; local price left as is (audit #%d)", sku, row.id)
         return PriceChangeOutcome(sku, "applied", old, new_price, result.message, row.id,
                                   result.request_id, result.is_mock)
     finally:
+        keeper.stop()
         locks.release(session_factory, claim, owner)

@@ -112,7 +112,7 @@ Then open http://localhost:8080 in Chrome and sign in as both users. Chrome trea
 6. Open `https://<app>.fly.dev`, sign in, check the dashboard, then run `fly secrets unset BOOTSTRAP_ADMIN_PASSWORD BOOTSTRAP_VIEWER_PASSWORD`.
 7. Take the first backup: `fly ssh console -C "fba backup-db"`.
 
-**Updates:** `fly deploy`. The URL and volume stay the same. Deploys are rolling and there's one Machine, so expect a short restart. Schema changes run automatically at start, after a verified pre-migration backup.
+**Updates:** `fly deploy`. The URL and volume stay the same. Deploys are rolling and there's one Machine, so expect a short restart. Schema changes run automatically at start, after a verified pre-migration backup, each in a single transaction. A failed migration is rolled back completely; the error names the backup and the database stays at its previous version.
 
 ## 5. Backup, rollback and recovery
 

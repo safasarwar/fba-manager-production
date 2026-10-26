@@ -74,6 +74,8 @@ The dashboard says revenue isn't shown for live data.
 * The SP-API client retries 429, 5xx and network errors a bounded number of times (`SP_API_MAX_RETRIES`, default 4), within its wait budget. A 429 is retried only after the shared limiter's wait (see below), and only if that wait fits the budget.
 * These errors are marked `job_retry = False`, so the job runner doesn't start another round of retries in the same run. A persistent 5xx therefore costs at most 5 requests per run, not 15.
 * The scheduler waits a full job interval after a `failed`, `suspect` or `partial` run before trying again.
+* **No request while holding the database write lock.** Before every SP-API request the job's session must have no uncommitted changes. The order sync commits each page, and the snapshots write only after their last page. A violation fails the run with `WriteTransactionHeld` before anything is sent.
+* **Database busy.** If another process holds SQLite's write lock for more than 15 s, the attempt fails with `DatabaseBusy` and is rolled back. Saved order pages and their checkpoint are kept, and a listings or inventory snapshot saves nothing. The run isn't retried within the same run; the next scheduled run resumes.
 
 ## Rate limits shared between processes
 
