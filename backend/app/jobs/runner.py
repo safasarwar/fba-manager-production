@@ -15,6 +15,13 @@ Guarantees for every call to JobRunner.run():
     blocked in a call keeps running until that call returns, but it can no longer save. A
     KeyboardInterrupt (second Ctrl+C) also ends the run as `interrupted`. Interrupted runs raise
     no alert, do not count as an attempt for scheduling or freshness, and release their lock.
+  * Watchdog (hung jobs): every run has a maximum runtime and a stall limit (JobDefinition).
+    Progress is recorded at each attempt start, each ctx.checkpoint() (called before every
+    external call / page) and each successful commit. A run past either limit is cancelled:
+    it is recorded at once as `failed` (JobTimedOut) with an alert, its lock is no longer renewed
+    (so it expires and the next run can start), and from then on every checkpoint and commit
+    of that run is refused. Nothing kills the thread: a call already in flight finishes or
+    times out on its own (HTTP timeout, SQLite busy timeout), then the job can save nothing.
   * With an idempotency key, a job that already succeeded for that key is recorded as
     `skipped_duplicate` and not executed again.
   * Each attempt runs in its own transaction; a failed attempt is rolled back completely.
@@ -36,7 +43,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import delete, event, select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -61,24 +68,106 @@ class JobInterrupted(RuntimeError):
     """A stop was requested (scheduler shutdown); the job's remaining work is not saved."""
 
 
+class JobTimedOut(RuntimeError):
+    """The watchdog cancelled the run (maximum runtime or no progress); nothing more is saved."""
+
+
+# Longest a single LEGITIMATE external call may take with the client's own retries, so a job
+# waiting on Amazon is never mistaken for a stalled one. Per attempt the SP-API client may wait
+# for a rate-limit slot (SP_API_MAX_WAIT_SECONDS), fetch an access token and send the request
+# (SP_API_TIMEOUT_SECONDS each) and back off (BACKOFF_CAP_SECONDS in sp_api/http.py, 30 s).
+SP_API_BACKOFF_CAP_SECONDS = 30
+STALL_MARGIN_SECONDS = 60
+DEFAULT_MAX_RUNTIME_SECONDS = 3600
+
+
+def stall_budget_seconds(settings: Settings) -> int:
+    attempts = settings.sp_api_max_retries + 1
+    per_attempt = (settings.sp_api_max_wait_seconds + 2 * settings.sp_api_timeout_seconds
+                   + SP_API_BACKOFF_CAP_SECONDS)
+    return int(attempts * per_attempt + STALL_MARGIN_SECONDS)
+
+
 class LockHeartbeat:
     """Keeps one lock alive (a job run's, or the scheduler's) and guards commits under it.
 
     * renew(): extends the lock. A database error is logged and retried on the next beat (the
       lock is not lost yet); "no longer the owner" marks the lock as lost for good.
-    * guard(session): before each commit, refuses it if a stop was requested (JobInterrupted),
-      then verifies in the same transaction that the lock is still held (LockLostError), so a run
-      that was cancelled or lost its lock can never save work.
+    * guard(session): before each commit, refuses it if a stop was requested (JobInterrupted) or
+      the watchdog cancelled the run (JobTimedOut), then verifies in the same transaction that the
+      lock is still held (LockLostError), so a run that was cancelled or lost its lock can never
+      save work. A successful commit counts as progress.
+    * checkpoint(): the same refusals without a database round trip, for jobs to call before each
+      external call or unit of work; it also records progress.
+    * watchdog(): cancels the run once it exceeds max_runtime_seconds or has made no progress for
+      stall_seconds (each beat, and at every checkpoint/commit). It then stops renewing the lock.
     """
 
     def __init__(self, sf: sessionmaker, name: str, owner: str, ttl_seconds: float,
                  clock: Callable[[], datetime], cancel: threading.Event | None = None,
-                 kind: str = "job"):
+                 kind: str = "job", max_runtime_seconds: float | None = None,
+                 stall_seconds: float | None = None,
+                 on_timeout: Callable[[str], None] | None = None):
         self.sf, self.name, self.owner, self.ttl, self.clock = sf, name, owner, ttl_seconds, clock
         self.cancel, self.kind = cancel, kind
+        self.max_runtime, self.stall = max_runtime_seconds, stall_seconds
+        self.on_timeout = on_timeout
         self.lost = False
+        self.timed_out: str | None = None    # reason, once the watchdog cancelled the run
+        self.started_at = self.last_progress = clock()
+        self._watch_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def progress(self) -> None:
+        self.last_progress = self.clock()
+
+    def watchdog(self, notify: bool = False) -> str | None:
+        """The cancellation reason if the run is (now) over a limit, else None.
+
+        notify=True (heartbeat thread only) also records the timeout at once through
+        on_timeout, so a run whose thread never returns is still closed. The job's own thread
+        never does this: it may hold SQLite's write lock, and the runner records the outcome
+        when the JobTimedOut it raises comes back."""
+        with self._watch_lock:
+            if self.timed_out is not None:
+                return self.timed_out
+            now = self.clock()
+            if self.max_runtime and now - self.started_at >= timedelta(seconds=self.max_runtime):
+                reason = f"exceeded its maximum runtime of {self.max_runtime:.0f} s"
+            elif self.stall and now - self.last_progress >= timedelta(seconds=self.stall):
+                reason = f"made no progress for {self.stall:.0f} s (stalled)"
+            else:
+                return None
+            self.timed_out = reason
+        log.error("%s=%s CANCELLED: %s; it can no longer save anything", self.kind, self.name,
+                  reason)
+        if notify and self.on_timeout is not None:
+            try:
+                self.on_timeout(reason)
+            except SQLAlchemyError as e:
+                # e.g. the stuck job holds SQLite's write lock. The lock is no longer renewed, so
+                # recovery closes the run (AbandonedRun) once it expires.
+                log.error("%s=%s could not record its timeout now (%s); recovery will close "
+                          "it after its lock expires", self.kind, self.name, e)
+        return reason
+
+    def check(self) -> None:
+        """Raise if this run may not continue: stop requested, cancelled, or lock lost."""
+        if self.cancel is not None and self.cancel.is_set():
+            raise JobInterrupted(f"Stop requested: '{self.name}' was interrupted; nothing more "
+                                 "from it was saved")
+        reason = self.watchdog()
+        if reason is not None:
+            raise JobTimedOut(f"'{self.name}' {reason}; it was cancelled and nothing more from "
+                              "it was saved")
+        if self.lost:
+            raise LockLostError(f"Lock '{self.name}' is no longer held by this run; nothing more "
+                                "from it was saved")
+
+    def checkpoint(self) -> None:
+        self.check()
+        self.progress()
 
     def renew(self) -> bool:
         if self.lost:
@@ -98,18 +187,19 @@ class LockHeartbeat:
     def guard(self, session: Session) -> None:
         @event.listens_for(session, "before_commit")
         def _verify(s):
-            if self.cancel is not None and self.cancel.is_set():
-                raise JobInterrupted(f"Stop requested: '{self.name}' was interrupted before this "
-                                     "commit; nothing from it was saved")
+            self.check()
             try:
                 locks.verify_held(s, self.name, self.owner, self.clock())
             except LockLostError:
                 self.lost = True
                 raise
+            self.progress()
 
     def start(self, interval_seconds: float) -> None:
         def beat():
             while not self._stop.wait(interval_seconds):
+                if self.watchdog(notify=True) is not None:
+                    return  # cancelled: let the lock expire so the next run is not blocked
                 if not self.renew() and self.lost:
                     return
         self._thread = threading.Thread(target=beat, name=f"{self.kind}-heartbeat-{self.name}",
@@ -133,6 +223,13 @@ class JobContext:
     log: logging.Logger
     lock: LockHeartbeat | None = None
 
+    def checkpoint(self) -> None:
+        """Call before each external call or unit of work (e.g. every page). Raises
+        JobInterrupted / JobTimedOut / LockLostError if the run must stop; otherwise records
+        progress for the watchdog."""
+        if self.lock is not None:
+            self.lock.checkpoint()
+
 
 @dataclass(frozen=True)
 class JobDefinition:
@@ -141,6 +238,9 @@ class JobDefinition:
     func: Callable[[JobContext], dict]
     interval_minutes: int | None = None
     mutates_account: bool = False
+    # Watchdog limits (see LockHeartbeat.watchdog). stall_seconds=None: stall_budget_seconds().
+    max_runtime_seconds: int = DEFAULT_MAX_RUNTIME_SECONDS
+    stall_seconds: int | None = None
 
 
 @dataclass
@@ -188,6 +288,14 @@ class JobRunner:
         # disables the thread (tests then renew explicitly through ctx.lock).
         self.heartbeat_seconds = (settings.job_lock_ttl_seconds / 3 if heartbeat_seconds is None
                                   else heartbeat_seconds)
+        for job in registry.values():
+            if self.stall_seconds(job) >= job.max_runtime_seconds:
+                log.warning("job=%s stall limit (%d s) is not below its maximum runtime (%d s); "
+                            "the SP-API wait/retry settings are unusually high", job.name,
+                            self.stall_seconds(job), job.max_runtime_seconds)
+
+    def stall_seconds(self, job: JobDefinition) -> int:
+        return job.stall_seconds or stall_budget_seconds(self.settings)
 
     # --- public ----------------------------------------------------------------------------
 
@@ -300,8 +408,13 @@ class JobRunner:
             s.commit()
             run_id = run.id
 
+        def timed_out(reason: str) -> None:  # runs in the heartbeat thread
+            self._record_timeout(job, run_id, reason, heartbeat.started_at)
+
         heartbeat = LockHeartbeat(self.sf, job.name, owner, self.settings.job_lock_ttl_seconds,
-                                  self.now, cancel=self.stop_event)
+                                  self.now, cancel=self.stop_event,
+                                  max_runtime_seconds=job.max_runtime_seconds,
+                                  stall_seconds=self.stall_seconds(job), on_timeout=timed_out)
         if self.heartbeat_seconds > 0:
             heartbeat.start(self.heartbeat_seconds)
         t0 = time.monotonic()
@@ -316,6 +429,10 @@ class JobRunner:
                     status, error = "interrupted", JobInterrupted(
                         f"Stop requested before attempt {attempt} of '{job.name}' started")
                     break
+                if heartbeat.watchdog() is not None:  # nor after a timeout
+                    error = JobTimedOut(f"'{job.name}' {heartbeat.timed_out}; not retrying")
+                    break
+                heartbeat.progress()
                 with self.sf() as s:
                     heartbeat.guard(s)
                     ctx = JobContext(s, self.sf, self.settings, self.clients, run_id, attempt,
@@ -363,11 +480,14 @@ class JobRunner:
                                     int((time.monotonic() - t0) * 1000))
 
         if not recorded:
-            # Recovery already marked this run failed (its lock was lost) and alerted.
-            log.error("job=%s run=%d had already been recovered as abandoned; its own outcome "
-                      "(%s) was not recorded", job.name, run_id, status)
-            return JobRunResult(run_id, job.name, "failed", attempt, "AbandonedRun",
-                                "Run was recovered as abandoned after losing its lock", None)
+            # Already closed - by the watchdog (JobTimedOut) or by recovery after losing its lock
+            # (AbandonedRun) - which also alerted. Report what was recorded.
+            with self.sf() as s:
+                row = s.get(JobRun, run_id)
+            log.error("job=%s run=%d had already been closed as %s; its own outcome (%s) was not "
+                      "recorded", job.name, run_id, row.error_type, status)
+            return JobRunResult(run_id, job.name, row.status, attempt, row.error_type,
+                                row.error_message, None)
         if status == "interrupted":
             log.warning("job=%s run=%d interrupted (stop requested); nothing more was saved and "
                         "it will run again when next due", job.name, run_id)
@@ -393,6 +513,23 @@ class JobRunner:
                           .values(**values).execution_options(synchronize_session=False)).rowcount
             s.commit()
         return n == 1
+
+    def _record_timeout(self, job: JobDefinition, run_id: int, reason: str,
+                        started_at: datetime) -> None:
+        """Close a cancelled run immediately - its thread may never return - and alert."""
+        now = self.now()
+        message = (f"Run #{run_id} {reason}. It was cancelled: nothing it does from now on can be "
+                   "saved, and its lock will expire so the next run can start.")
+        with self.sf() as s:
+            n = s.execute(update(JobRun).where(JobRun.id == run_id, JobRun.status == "running")
+                          .values(status="failed", finished_at=now, error_type="JobTimedOut",
+                                  error_message=message,
+                                  duration_ms=int((now - started_at).total_seconds() * 1000))
+                          .execution_options(synchronize_session=False)).rowcount
+            s.commit()
+        if n == 1:
+            self._alert_failure(job.name, run_id, message,
+                                "critical" if job.mutates_account else "warning")
 
     def _alert_failure(self, job_name: str, run_id: int, message: str, severity: str) -> None:
         title = f"Job '{job_name}' failed"

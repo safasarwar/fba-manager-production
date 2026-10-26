@@ -21,7 +21,7 @@ from app.jobs.scheduler import run_due
 from app.models import Alert, AppMeta, JobLock, JobRun
 from tests.conftest import make_settings
 
-TTL = 900  # default job_lock_ttl_seconds
+TTL = 180  # default job_lock_ttl_seconds (Milestone 7 step 1)
 
 
 class FakeClock:

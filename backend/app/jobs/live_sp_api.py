@@ -19,6 +19,11 @@ LISTINGS and FBA INVENTORY - all-or-nothing snapshots.
     starts again from page 1. (Inventory tokens expire after 30 s, so resuming is not possible.)
 
 Every run: any rejected record -> require_clean() -> "suspect", nothing from that page saved.
+
+CANCELLATION (watchdog timeout, scheduler stop, lost lock): ctx.checkpoint() runs before every
+page request and before a snapshot's write phase, and every commit is checked too. Orders keep
+every page committed before the cancellation (with its checkpoint); a cancelled snapshot saves
+nothing.
 """
 
 from __future__ import annotations
@@ -146,6 +151,7 @@ def live_sync_orders(ctx: JobContext) -> dict:
     seen: set[str] = set()
     restarted = False
     while True:
+        ctx.checkpoint()  # before every page request: stop here if cancelled
         if run["pages_this_run"] >= ORDER_MAX_PAGES_PER_RUN:
             raise SyncPaused(f"page cap of {ORDER_MAX_PAGES_PER_RUN} reached", progress())
         token = state.page_token
@@ -223,6 +229,7 @@ def live_sync_catalog(ctx: JobContext) -> dict:
     seen: set[str] = set()
     token, pages, reported = None, 0, None
     while True:
+        ctx.checkpoint()  # before every page request: stop here if cancelled
         page = reader.listings_page(token)
         pages += 1
         _note_page(page, totals)
@@ -245,6 +252,7 @@ def live_sync_catalog(ctx: JobContext) -> dict:
             raise SuspectDataError("Listings: page limit reached. Nothing was saved.")
         token = page.next_token
 
+    ctx.checkpoint()  # all pages fetched: do not start writing if cancelled meanwhile
     known = s.scalar(select(func.count()).select_from(Product))
     require_nonempty("Listings", len(records), known=known, live=True)
     if reported is not None and reported != len(records):
@@ -304,6 +312,7 @@ def live_sync_inventory(ctx: JobContext) -> dict:
     seen: set[str] = set()
     token, pages = None, 0
     while True:
+        ctx.checkpoint()  # before every page request: stop here if cancelled
         page = reader.inventory_page(token)
         pages += 1
         _note_page(page, totals)
@@ -322,6 +331,7 @@ def live_sync_inventory(ctx: JobContext) -> dict:
             raise SuspectDataError("FBA inventory: page limit reached. Nothing was saved.")
         token = page.next_token
 
+    ctx.checkpoint()  # all pages fetched: do not start writing if cancelled meanwhile
     sellable = s.scalar(select(func.count()).select_from(Product).where(
         Product.is_parent.is_(False)))
     require_nonempty("FBA inventory", len(records), known=sellable, live=True)

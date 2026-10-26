@@ -251,22 +251,40 @@ def cleanup_auth(ctx: JobContext) -> dict:
     return purge_auth_records(ctx.session, ctx.settings, utcnow())
 
 
+# Watchdog limits (JobRunner): a run is cancelled after max_runtime_seconds, or after
+# stall_seconds without progress. Progress = each attempt start, each ctx.checkpoint() (the live
+# syncs call it before every Amazon page) and each commit. Mock runs of every job finish in
+# about a second.
+#  * Live SP-API syncs keep the default stall limit, stall_budget_seconds(): the longest ONE page
+#    request may legitimately take with the client's rate-limit wait and retries (about 18.5 min
+#    with the default SP_API_* settings). Their 1 h maximum is far above a normal run: orders read
+#    at most 50 pages per run (in practice the 20-request burst, then the run pauses because the
+#    next slot is beyond SP_API_MAX_WAIT_SECONDS); listings and inventory snapshots read at most
+#    200 pages at 5 and 2 requests/s (well under 2 minutes without retries).
+#  * Pricing, account health and PPC have no live integration yet (live mode refuses at once),
+#    so their work is local: 5 min without progress or 15 min in total is already abnormal.
+#    Revisit these limits together with their live integrations.
+#  * cleanup_auth only deletes bounded batches (1000 rows) in the local database.
+LOCAL_ONLY = dict(max_runtime_seconds=900, stall_seconds=300)
+
 JOBS: dict[str, JobDefinition] = {
     j.name: j
     for j in [
         JobDefinition("sync_catalog", "Pull listings + variations, flag listing issues",
-                      sync_catalog, interval_minutes=360),
-        JobDefinition("sync_orders", "Pull new/updated orders", sync_orders, interval_minutes=30),
+                      sync_catalog, interval_minutes=360, max_runtime_seconds=3600),
+        JobDefinition("sync_orders", "Pull new/updated orders", sync_orders, interval_minutes=30,
+                      max_runtime_seconds=3600),
         JobDefinition("sync_inventory", "Snapshot FBA inventory, replenishment alerts",
-                      sync_inventory, interval_minutes=60),
+                      sync_inventory, interval_minutes=60, max_runtime_seconds=3600),
         JobDefinition("sync_pricing", "Snapshot prices + Buy Box status", sync_pricing,
-                      interval_minutes=60),
+                      interval_minutes=60, **LOCAL_ONLY),
         JobDefinition("check_account_health", "Snapshot account health metrics",
-                      check_account_health, interval_minutes=360),
+                      check_account_health, interval_minutes=360, **LOCAL_ONLY),
         JobDefinition("sync_ppc", "Pull campaigns + daily metrics, ACoS alerts", sync_ppc,
-                      interval_minutes=360),
+                      interval_minutes=360, **LOCAL_ONLY),
         JobDefinition("cleanup_auth", "Delete expired sessions and stale login throttles",
-                      cleanup_auth, interval_minutes=60),
+                      cleanup_auth, interval_minutes=60, max_runtime_seconds=600,
+                      stall_seconds=300),
     ]
 }
 

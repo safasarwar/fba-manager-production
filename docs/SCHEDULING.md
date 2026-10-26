@@ -56,6 +56,24 @@ Shutdown is cooperative. Python can't forcibly stop a job that's already running
 * **Closing the window, End task, Task Scheduler's time limit, a crash, or sleep/hibernation** stop the process without any cleanup. The unfinished run stays `running` until its lock expires (`JOB_LOCK_TTL_SECONDS`, 3 minutes). The next scheduler pass, the next run of that job or the next API start then marks it failed (`AbandonedRun`) with an alert.
 * A process that wakes up after its lock was taken over can't save anything, and a scheduler that finds its ownership taken over exits with code 3.
 
+## Hung jobs (watchdog)
+
+Each job has a **maximum runtime** and a **stall limit** (`backend/app/jobs/definitions.py`). A job counts as making progress when an attempt starts, when it reaches a checkpoint (the live Amazon syncs check in before every page request) and whenever it saves.
+
+| Jobs | Stall limit | Maximum runtime | Why |
+|---|---|---|---|
+| `sync_catalog`, `sync_orders`, `sync_inventory` | 18.5 min (worked out from the `SP_API_*` settings) | 1 hour | One page request may legitimately wait that long, counting rate-limit waits and the client's retries. A normal live run takes a few minutes. |
+| `sync_pricing`, `check_account_health`, `sync_ppc` | 5 min | 15 min | No live integration yet, so the work is local only. To revisit with their integrations. |
+| `cleanup_auth` | 5 min | 10 min | Bounded batches in the local database |
+
+When a run goes past either limit:
+
+1. It's recorded straight away as **failed (`JobTimedOut`)**, with an alert, even if its thread never returns.
+2. Its lock is no longer renewed, so it expires after `JOB_LOCK_TTL_SECONDS` (3 min) and the next run can start.
+3. Everything the run tries afterwards is refused: further checkpoints, saves and retries. Data it saved earlier is kept, such as completed order pages and their resume point. A cancelled listings or inventory snapshot saves nothing.
+
+Nothing forcibly stops the job's thread; Python can't do that. A request already in flight finishes or times out on its own: HTTP requests time out after `SP_API_TIMEOUT_SECONDS`, and SQLite gives up waiting after 15 s. The job then stops at its next checkpoint or save, without having saved anything. A job truly stuck forever in code that never returns would keep its thread until the process is restarted, but it can no longer save anything, and the job itself carries on with the next run.
+
 ## Registering the task (only when you decide to)
 
 Run in PowerShell as your normal user. Check the path first.

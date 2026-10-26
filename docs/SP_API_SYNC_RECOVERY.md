@@ -75,6 +75,12 @@ The dashboard says revenue isn't shown for live data.
 * These errors are marked `job_retry = False`, so the job runner doesn't start another round of retries in the same run. A persistent 5xx therefore costs at most 5 requests per run, not 15.
 * The scheduler waits a full job interval after a `failed`, `suspect` or `partial` run before trying again.
 
+## Cancellation (timeouts, stop requests, lost locks)
+
+* Every sync checks in before each page request and before a snapshot's write phase, and every save is checked too. A cancelled run therefore sends no further requests and saves nothing more. The cause can be the watchdog (`JobTimedOut`, see `SCHEDULING.md`), a scheduler stop (`interrupted`) or a lost lock (`LockLostError`).
+* **Orders** keep every page saved before the cancellation, together with its checkpoint. The next run resumes from the last saved page.
+* **Listings and FBA inventory** snapshots save nothing when cancelled. The next run starts again from page 1.
+
 ## Known limitations
 
 * **Unverified formats.** Response formats come from Amazon's documentation and haven't been checked against real responses (see `SP_API_SCHEMA_ASSUMPTIONS.md`).

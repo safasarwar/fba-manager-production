@@ -320,12 +320,20 @@ def _stop_signal(p):
         p.send_signal(signal.SIGTERM)
 
 
-def _wait_for(predicate, timeout=30.0, what="condition"):
+STARTUP_TIMEOUT = 120.0  # Python + app import alone takes ~19 s on the (slow) development PC
+
+
+def _wait_for(predicate, timeout=30.0, what="condition", child=None):
+    """Poll until predicate() is truthy. If `child` exits meanwhile, fail at once with its output
+    instead of waiting for the timeout."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
         if value:
             return value
+        if child is not None and child.poll() is not None:
+            out, _ = child.communicate(timeout=30)
+            raise AssertionError(f"child exited ({child.returncode}) before {what}:\n{out}")
         time.sleep(0.1)
     raise AssertionError(f"timed out waiting for {what}")
 
@@ -359,11 +367,11 @@ def db(tmp_path):
 def test_real_process_renews_its_locks_and_stops_gracefully_on_signal(db, driver):
     p = driver()
     first = _wait_for(lambda: (lambda r: r.expires_at if r else None)(
-        _lock(db, "slow")), what="job lock")
+        _lock(db, "slow")), timeout=STARTUP_TIMEOUT, what="job lock", child=p)
     _wait_for(lambda: (_lock(db, "slow") or first).expires_at > first + timedelta(seconds=1),
               timeout=15, what="lock renewal by the child's heartbeat")
     assert _lock(db, SCHEDULER_LOCK) is not None
-    pages_before = int(_wait_for(lambda: meta(db, "page"), what="first page"))
+    pages_before = int(_wait_for(lambda: meta(db, "page"), what="first page", child=p))
     _stop_signal(p)
     out, _ = p.communicate(timeout=30)
     assert p.returncode == 0 and "OUTCOME stopped" in out, out
@@ -375,14 +383,15 @@ def test_real_process_renews_its_locks_and_stops_gracefully_on_signal(db, driver
 
 def test_real_second_scheduler_cli_exits_cleanly_without_running_anything(db, driver, tmp_path):
     p = driver()
-    _wait_for(lambda: runs(db, "slow"), what="the driver's own run")   # its row exists first
+    _wait_for(lambda: runs(db, "slow"), timeout=STARTUP_TIMEOUT, what="the driver's own run",
+              child=p)                                     # its row exists first
     before = [(r.id, r.job_name) for r in runs(db)]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SP_API", "ADS_API", "LIVE_"))}
     env.update(APP_MODE="mock", DATA_DIR=str(tmp_path / "data"), LOG_DIR=str(tmp_path / "logs"),
                JOB_LOCK_TTL_SECONDS="5")
     for cmd in (["run-due"], ["scheduler", "--tick", "1"]):
         r = subprocess.run([sys.executable, "-m", "app.cli", *cmd], cwd=BACKEND, env=env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=STARTUP_TIMEOUT + 60)
         assert r.returncode == 0, r.stderr
         assert "Another scheduler is already active; nothing was run." in r.stderr
     assert [(r.id, r.job_name) for r in runs(db)] == before  # nothing run, no skipped_locked
@@ -392,7 +401,8 @@ def test_real_second_scheduler_cli_exits_cleanly_without_running_anything(db, dr
 
 def test_real_hard_kill_is_recovered_after_the_lock_ttl(db, driver):
     p = driver()
-    _wait_for(lambda: meta(db, "page"), what="the job working")      # lock + run row exist
+    _wait_for(lambda: meta(db, "page"), timeout=STARTUP_TIMEOUT, what="the job working",
+              child=p)                                     # lock + run row exist
     p.kill()                                              # no handlers, no cleanup
     p.communicate(timeout=30)
     assert [r.status for r in runs(db, "slow")] == ["running"]

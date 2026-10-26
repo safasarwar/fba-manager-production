@@ -23,10 +23,21 @@ def test_seed_populates_labelled_mock_data(seeded):
 
 
 def test_resync_is_idempotent(seeded):
-    before = {m: count(seeded, m) for m in (Product, Order, PpcDailyMetric)}
+    """Re-syncing duplicates nothing. The mock marketplace includes today's orders up to "now",
+    and the seeded database was created when the test session started, so orders placed since
+    then legitimately appear - only orders up to the seed's newest one are compared."""
+    with seeded.session_factory() as s:
+        cutoff = s.scalar(select(func.max(Order.purchase_date)))
+        known = set(s.scalars(select(Order.amazon_order_id)))
+    before = {m: count(seeded, m) for m in (Product, PpcDailyMetric)}
     for name in ("sync_catalog", "sync_orders", "sync_ppc"):
         assert seeded.runner.run(name).status == "succeeded"
-    assert {m: count(seeded, m) for m in (Product, Order, PpcDailyMetric)} == before
+    assert {m: count(seeded, m) for m in (Product, PpcDailyMetric)} == before
+    with seeded.session_factory() as s:
+        ids = s.scalars(select(Order.amazon_order_id)).all()
+        old = set(s.scalars(select(Order.amazon_order_id).where(Order.purchase_date <= cutoff)))
+    assert len(ids) == len(set(ids))                       # no duplicates
+    assert old == known                                    # nothing existing changed or vanished
 
 
 def test_inventory_recommendations(seeded):
