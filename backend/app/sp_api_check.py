@@ -14,7 +14,9 @@ Safety:
   * Output contains statuses, request ids and record counts only - never credentials, tokens,
     authorization headers or response bodies. Every line also passes through redact().
   * Retries follow the existing bounded client policy; nothing is repeated beyond it.
-  * The database, sync jobs and mock data are not touched.
+  * Sync jobs and mock data are not touched. With --confirm, the configured database is opened
+    only for the shared SP-API rate limits (api_rate_limits), so this check and the running app
+    never both spend the same allowance. Without --confirm nothing is opened.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from collections.abc import Callable
 import httpx
 
 from app.config import Settings
+from app.db import init_db, make_engine, make_session_factory
 from app.integrations.base import IntegrationNotConfigured
 from app.integrations.sp_api.auth import LwaUnavailable, SpApiAuthError
 from app.integrations.sp_api.http import (
@@ -33,6 +36,7 @@ from app.integrations.sp_api.http import (
     SpApiRateLimited,
     SpApiRequestError,
     SpApiServerError,
+    SharedRateLimiter,
     SpApiUnexpectedResponse,
     build_sp_api_http_client,
 )
@@ -68,6 +72,19 @@ def _plan(settings: Settings, check: str) -> tuple[str, str, dict]:
         "details": "true"}
 
 
+def _shared_limiter(settings: Settings, client_kwargs: dict) -> SharedRateLimiter:
+    """The same database-backed rate limits the API server and scheduler use, so this check
+    never spends allowance they think they have. Opens (and if needed creates / migrates, with a
+    backup) the configured database; only the api_rate_limits table is written."""
+    if settings.mock_locked:  # refuse before touching any database (same message as the client)
+        raise IntegrationNotConfigured(
+            "This build is mock-locked: the SP-API client is disabled and cannot contact Amazon.")
+    engine = make_engine(settings.resolved_database_url)
+    init_db(engine, settings.data_source, backup_dir=settings.resolved_backup_dir)
+    kwargs = {k: client_kwargs[k] for k in ("clock", "sleep") if k in client_kwargs}
+    return SharedRateLimiter(make_session_factory(engine), **kwargs)
+
+
 def run_check(settings: Settings, *, check: str = "listings", confirm: bool = False,
               out: Callable[[str], None] = print,
               transport: httpx.BaseTransport | None = None,
@@ -101,7 +118,8 @@ def run_check(settings: Settings, *, check: str = "listings", confirm: bool = Fa
         return NOT_RUN
 
     try:
-        client = build_sp_api_http_client(settings, transport=transport,
+        limiter = _shared_limiter(settings, client_kwargs)
+        client = build_sp_api_http_client(settings, limiter=limiter, transport=transport,
                                           lwa_transport=lwa_transport, **client_kwargs)
     except IntegrationNotConfigured as e:
         say(f"FAILED  configuration: {e}")

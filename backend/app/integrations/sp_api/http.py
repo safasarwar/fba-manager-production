@@ -3,29 +3,36 @@
 Guarantees (each covered by tests in tests/test_sp_api_core.py):
   * Read-only: the transport refuses every method except GET before anything is sent, and only
     allow-listed operations/paths can be called. Buyer/recipient PII data sets are refused.
-  * Rate limits: a token bucket per operation, seeded with Amazon's documented defaults and
-    updated from the `x-amzn-RateLimit-Limit` response header. If a call would wait longer than
-    the configured budget, it fails fast as a transient error so the job can resume next run.
-  * Bounded retries with exponential backoff + jitter for 429, 5xx and network errors only.
+  * Rate limits: a token bucket per operation SHARED by every process using the database
+    (SharedRateLimiter), seeded with Amazon's documented defaults and updated from the
+    `x-amzn-RateLimit-Limit` response header. If a call would wait longer than the configured
+    budget, it fails fast as a transient error so the job can resume next run.
+  * HTTP 429: the operation is blocked for every process until `Retry-After` (seconds or an
+    HTTP date) or, without it, one refill interval / the backoff delay; the retry then waits in
+    the limiter, so a retry that cannot succeed within the budget is never sent.
+  * Bounded retries with exponential backoff + jitter for 5xx and network errors.
   * One forced token refresh when the SP-API reports an invalid/expired access token.
   * Clear, classified errors that carry Amazon's request id; nothing secret in messages or logs.
 """
 
 from __future__ import annotations
 
+import email.utils
 import logging
+import math
 import platform
 import random
 import re
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from app import __version__
+from app import __version__, cancellation
 from app.config import Settings
 from app.integrations.base import (
     IntegrationNotConfigured,
@@ -33,6 +40,7 @@ from app.integrations.base import (
     TransientIntegrationError,
 )
 from app.integrations.sp_api.auth import LwaTokenProvider, LwaUnavailable, SpApiAuthError
+from app.models import ApiRateLimit
 
 log = logging.getLogger("fba.sp_api")
 
@@ -117,70 +125,170 @@ class ReadOnlyTransport(httpx.BaseTransport):
         self._inner.close()
 
 
-# --- rate limiting -------------------------------------------------------------------------
+# --- rate limiting (shared between processes) ----------------------------------------------
+
+MAX_BLOCK_SECONDS = 3600.0  # cap for Retry-After and stored blocks (garbage headers, clock jumps)
+CAS_ATTEMPTS = 8            # optimistic-update retries under contention before failing safe
+WAIT_SLICE_SECONDS = 1.0    # inside a job, waits are sliced so a cancellation ends them quickly
 
 
-class _Bucket:
-    def __init__(self, rate: float, burst: int, now: float):
-        self.rate, self.burst, self.tokens, self.updated = rate, burst, float(burst), now
-
-    def refill(self, now: float) -> None:
-        self.tokens = min(self.burst, self.tokens + (now - self.updated) * self.rate)
-        self.updated = now
+class RateLimitStateUnavailable(SpApiRateLimited):
+    """The shared rate-limit state could not be read or updated. Nothing was sent: without it there
+    is no way to know whether a request is allowed. (A SpApiRateLimited, so a sync pauses.)"""
 
 
-class RateLimiter:
-    """Token bucket per operation. Thread-safe; waits are reserved so callers queue fairly.
+class SharedRateLimiter:
+    """Token bucket per operation, stored in the database table api_rate_limits, so every process
+    using the same database - API server, scheduler, CLI - draws from ONE allowance. There is no
+    in-memory fallback.
 
-    Limitation: per process. Amazon's limits apply per seller+app across all processes, so two
-    processes calling the same operation can still be throttled (handled by 429 retries).
+    * acquire(): one short transaction reads the bucket, refills it for the time passed and
+      computes the wait (bucket empty, or blocked after a 429). If the wait exceeds the budget it
+      refuses without reserving; otherwise it reserves a token with a compare-and-set on
+      `version` and commits. Only then does it wait - no transaction is open while waiting or
+      during the request. A concurrent reservation makes the compare-and-set miss; that is
+      retried a bounded number of times, then the call fails safe.
+    * throttled(): after a 429, empties the bucket and blocks the operation for every process
+      until Retry-After (or the fallback: one refill interval or the backoff delay).
+    * observe_limit(): adopts the rate Amazon reports (x-amzn-RateLimit-Limit) for all processes.
+      Burst sizes are not reported by Amazon; the documented defaults in OPERATIONS are used.
+    * Every database error fails safe (RateLimitStateUnavailable): the request is not sent.
+    * Times are wall-clock epoch seconds (shared between processes). A clock that moves backwards
+      gives no refill credit; a reservation by a process that then crashed only makes the others
+      wait a little longer until the bucket refills.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, session_factory, *, scope: str = "sp_api",
+                 clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep):
-        self._clock, self._sleep = clock, sleep
-        self._buckets: dict[str, _Bucket] = {}
-        self._lock = threading.Lock()
+        self.sf, self.scope, self._clock, self._sleep = session_factory, scope, clock, sleep
 
-    def _bucket(self, op: Operation) -> _Bucket:
-        b = self._buckets.get(op.name)
-        if b is None:
-            b = self._buckets[op.name] = _Bucket(op.rate, op.burst, self._clock())
-        return b
+    def key(self, op: Operation) -> str:
+        return f"{self.scope}:{op.name}"
+
+    def now(self) -> float:
+        return self._clock()
+
+    # -- public -----------------------------------------------------------------------------
 
     def acquire(self, op: Operation, max_wait: float) -> float:
-        with self._lock:
-            b = self._bucket(op)
-            b.refill(self._clock())
-            wait = 0.0 if b.tokens >= 1 else (1 - b.tokens) / b.rate
-            if wait > max_wait:
-                raise SpApiRateLimited(
-                    f"{op.name}: rate limit would require waiting {wait:.0f}s, more than the "
-                    f"{max_wait:.0f}s budget. Stopping here; the next run will continue.")
-            b.tokens -= 1  # may go negative: the reservation makes later callers wait longer
-        if wait:
-            self._sleep(wait)
+        cancellation.check()  # never reserve for a run that must stop
+        wait = self._update(op, lambda row, now, tokens: self._reserve(op, row, now, tokens,
+                                                                        max_wait))
+        self._wait(op, wait)
         return wait
 
+    def throttled(self, op: Operation, retry_after: float | None, fallback: float) -> float:
+        """Record a 429: empty the bucket and block until Retry-After (else `fallback`) seconds
+        from now, for every process. Returns the block length used."""
+        block = retry_after if retry_after is not None else fallback
+        block = min(max(block, 0.0), MAX_BLOCK_SECONDS)
+
+        def apply(row, now, tokens):
+            until = max(row.blocked_until or 0.0, now + block)
+            return {"tokens": min(tokens, 0.0), "blocked_until": until}, block
+        return self._update(op, apply)
+
     def observe_limit(self, op: Operation, header: str | None) -> None:
-        """Adopt the rate Amazon reports for this seller+app (x-amzn-RateLimit-Limit)."""
         try:
             rate = float(header) if header else 0.0
         except ValueError:
             return
-        if 0 < rate <= 1000:
-            with self._lock:
-                self._bucket(op).rate = rate
-
-    def throttled(self, op: Operation) -> None:
-        with self._lock:
-            b = self._bucket(op)
-            b.refill(self._clock())
-            b.tokens = min(b.tokens, 0.0)
+        if not (math.isfinite(rate) and 0 < rate <= 1000) or rate == self.rate(op):
+            return  # unusable, or unchanged: no write (keeps contention low)
+        try:
+            self._update(op, lambda row, now, tokens: ({"rate": rate}, None))
+        except RateLimitStateUnavailable as e:  # keeps the previous rate; the next acquire
+            log.warning("sp_api op=%s could not store the reported rate: %s", op.name, e)
 
     def rate(self, op: Operation) -> float:
-        with self._lock:
-            return self._bucket(op).rate
+        try:
+            with self.sf() as s:
+                row = self._row(s, op)
+                return row.rate
+        except SQLAlchemyError:
+            return op.rate
+
+    # -- internals --------------------------------------------------------------------------
+
+    @staticmethod
+    def _reserve(op: Operation, row, now: float, tokens: float, max_wait: float):
+        token_wait = 0.0 if tokens >= 1 else (1 - tokens) / row.rate
+        blocked = max(0.0, min((row.blocked_until or 0.0) - now, MAX_BLOCK_SECONDS))
+        wait = max(token_wait, blocked)
+        if wait > max_wait:
+            reason = "blocked after HTTP 429" if blocked >= token_wait else "rate limit"
+            raise SpApiRateLimited(
+                f"{op.name}: {reason} would require waiting {wait:.0f}s, more than the "
+                f"{max_wait:.0f}s budget. Stopping here; the next run will continue.")
+        return {"tokens": tokens - 1}, wait  # may go negative: later callers queue behind it
+
+    def _row(self, s, op: Operation):
+        t = ApiRateLimit.__table__
+        row = s.execute(select(t).where(t.c.key == self.key(op))).first()
+        if row is None:
+            try:
+                s.execute(t.insert().values(key=self.key(op), rate=op.rate, burst=op.burst,
+                                            tokens=float(op.burst), updated_at=self._clock(),
+                                            blocked_until=None, version=0))
+                s.commit()
+            except IntegrityError:  # another process created it first
+                s.rollback()
+            row = s.execute(select(t).where(t.c.key == self.key(op))).first()
+        return row
+
+    def _update(self, op: Operation, change):
+        """Read-refill-change-write with a compare-and-set on `version`, in a short session.
+        `change(row, now, refilled_tokens)` returns (values, result); it may raise to refuse."""
+        t = ApiRateLimit.__table__
+        try:
+            for _ in range(CAS_ATTEMPTS):
+                with self.sf() as s:
+                    row = self._row(s, op)
+                    now = self._clock()
+                    elapsed = max(0.0, now - row.updated_at)  # clock moved back: no credit
+                    tokens = min(float(row.burst), row.tokens + elapsed * row.rate)
+                    values, result = change(row, now, tokens)
+                    values.setdefault("tokens", tokens)
+                    n = s.execute(t.update().where(t.c.key == row.key,
+                                                   t.c.version == row.version)
+                                  .values(updated_at=max(now, row.updated_at),
+                                          version=row.version + 1, **values)).rowcount
+                    s.commit()
+                    if n == 1:
+                        return result
+        except SQLAlchemyError as e:
+            raise RateLimitStateUnavailable(
+                f"{op.name}: shared rate-limit state unavailable ({type(e).__name__}); "
+                "nothing was sent") from None
+        raise RateLimitStateUnavailable(
+            f"{op.name}: shared rate-limit state stayed contended after {CAS_ATTEMPTS} attempts; "
+            "nothing was sent")
+
+    def _wait(self, op: Operation, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        if not cancellation.active():  # outside a job (CLI check): one plain wait
+            self._sleep(seconds)
+            return
+        remaining = seconds
+        try:
+            while remaining > 0:
+                cancellation.check()
+                step = min(remaining, WAIT_SLICE_SECONDS)
+                self._sleep(step)
+                remaining -= step
+            cancellation.check()
+        except BaseException:
+            self._refund(op)  # the reserved slot was never used
+            raise
+
+    def _refund(self, op: Operation) -> None:
+        try:
+            self._update(op, lambda row, now, tokens: (
+                {"tokens": min(float(row.burst), tokens + 1)}, None))
+        except RateLimitStateUnavailable:
+            pass  # harmless: the bucket refills on its own
 
 
 # --- client --------------------------------------------------------------------------------
@@ -199,10 +307,9 @@ BACKOFF_CAP_SECONDS = 30.0
 
 
 class SpApiHttpClient:
-    def __init__(self, *, base_url: str, tokens: LwaTokenProvider,
+    def __init__(self, *, base_url: str, tokens: LwaTokenProvider, limiter: SharedRateLimiter,
                  transport: httpx.BaseTransport | None = None, timeout: float = 30.0,
                  max_retries: int = 4, max_wait: float = 120.0,
-                 limiter: RateLimiter | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  rng: Callable[[], float] = random.random,
                  clock: Callable[[], float] = time.monotonic):
@@ -210,7 +317,7 @@ class SpApiHttpClient:
         self.tokens = tokens
         self.max_retries = max_retries
         self.max_wait = max_wait
-        self.limiter = limiter or RateLimiter(clock=clock, sleep=sleep)
+        self.limiter = limiter  # shared via the database; deliberately no in-memory fallback
         self._sleep, self._rng, self._clock = sleep, rng, clock
         self._http = httpx.Client(
             transport=ReadOnlyTransport(transport or httpx.HTTPTransport(retries=0)),
@@ -270,11 +377,19 @@ class SpApiHttpClient:
                     f"{op.name}: access denied (HTTP 403; {_summary(body)}; request id "
                     f"{request_id}). The app may lack the '{op.role}' role, or the seller has "
                     "not authorized it for this marketplace.")
+            if status == 429:
+                last_error = SpApiRateLimited(
+                    f"{op.name}: HTTP 429 ({_summary(body)}; request id {request_id})")
+                retry_after = _retry_after_seconds(resp.headers.get("Retry-After"),
+                                                   self.limiter.now())
+                fallback = max(1 / self.limiter.rate(op), self._delay(attempt))
+                block = self.limiter.throttled(op, retry_after, fallback)
+                log.info("sp_api op=%s throttled: blocked %.1fs for all processes (%s)", op.name,
+                         block, "Retry-After" if retry_after is not None else "no Retry-After")
+                continue  # the next attempt waits in the limiter (or stops: beyond budget)
             if status in RETRYABLE_STATUS:
-                last_error = (SpApiRateLimited if status == 429 else SpApiServerError)(
+                last_error = SpApiServerError(
                     f"{op.name}: HTTP {status} ({_summary(body)}; request id {request_id})")
-                if status == 429:
-                    self.limiter.throttled(op)
                 self._backoff(op, attempt, attempts)
                 continue
             raise SpApiRequestError(
@@ -306,17 +421,21 @@ class SpApiHttpClient:
                  int((self._clock() - started) * 1000))
         return resp
 
+    def _delay(self, attempt: int) -> float:
+        delay = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (attempt - 1))
+        return delay * (0.5 + self._rng() / 2)  # jitter in [50%, 100%]
+
     def _backoff(self, op: Operation, attempt: int, attempts: int) -> None:
         if attempt >= attempts:
             return
-        delay = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (attempt - 1))
-        delay *= 0.5 + self._rng() / 2  # jitter in [50%, 100%]
+        delay = self._delay(attempt)
         log.info("sp_api op=%s retrying in %.1fs (attempt %d of %d)", op.name, delay, attempt + 1,
                  attempts)
         self._sleep(delay)
 
 
-def build_sp_api_http_client(settings: Settings, *, transport: httpx.BaseTransport | None = None,
+def build_sp_api_http_client(settings: Settings, *, limiter: SharedRateLimiter,
+                             transport: httpx.BaseTransport | None = None,
                              lwa_transport: httpx.BaseTransport | None = None,
                              **kwargs) -> SpApiHttpClient:
     if settings.mock_locked:
@@ -335,7 +454,7 @@ def build_sp_api_http_client(settings: Settings, *, transport: httpx.BaseTranspo
         timeout=settings.sp_api_timeout_seconds,
         **{k: v for k, v in kwargs.items() if k == "clock"})
     return SpApiHttpClient(
-        base_url=settings.sp_api_base_url, tokens=tokens, transport=transport,
+        base_url=settings.sp_api_base_url, tokens=tokens, limiter=limiter, transport=transport,
         timeout=settings.sp_api_timeout_seconds, max_retries=settings.sp_api_max_retries,
         max_wait=settings.sp_api_max_wait_seconds, **kwargs)
 
@@ -390,6 +509,29 @@ def _token_problem(status: int, body: dict) -> bool:
         return True
     text = _summary(body).lower()
     return "access token" in text and any(w in text for w in ("expired", "invalid", "revoked"))
+
+
+def _retry_after_seconds(value: str | None, now: float) -> float | None:
+    """Retry-After as seconds from now: delta-seconds or an HTTP date (RFC 9110). None if
+    missing or unusable; capped at MAX_BLOCK_SECONDS; a date in the past means 0."""
+    if not value or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = max(0.0, when.timestamp() - now)
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, MAX_BLOCK_SECONDS)
 
 
 def _float(value: str | None) -> float | None:

@@ -49,7 +49,7 @@ from sqlalchemy import delete, event, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app import locks
+from app import cancellation, locks
 from app.config import Settings
 from app.db import utcnow
 from app.integrations.base import TransientIntegrationError
@@ -438,7 +438,10 @@ class JobRunner:
                     ctx = JobContext(s, self.sf, self.settings, self.clients, run_id, attempt,
                                      log.getChild(job.name), heartbeat)
                     try:
-                        result = job.func(ctx)
+                        # Long waits deep inside the job (e.g. for a shared rate-limit slot) end
+                        # with this run's stop / timeout / lost-lock error (app/cancellation.py).
+                        with cancellation.bound(heartbeat.check):
+                            result = job.func(ctx)
                         s.commit()
                         status, error = "succeeded", None
                         break

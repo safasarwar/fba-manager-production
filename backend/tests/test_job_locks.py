@@ -310,8 +310,9 @@ def test_existing_database_gets_lock_owner_column_with_backup(tmp_path):
         cols = {r[1] for r in conn.execute(text("pragma table_info(job_runs)"))}
         version = conn.execute(text(
             "select value from app_meta where key = 'schema_version'")).scalar()
-    assert "lock_owner" in cols and version == str(db_module.LATEST_SCHEMA_VERSION) == "2"
-    backups = list(s.resolved_backup_dir.glob("*pre-migration-v1-to-v2*.db"))
+    latest = db_module.LATEST_SCHEMA_VERSION
+    assert "lock_owner" in cols and version == str(latest) and latest >= 2
+    backups = list(s.resolved_backup_dir.glob(f"*pre-migration-v1-to-v{latest}*.db"))
     assert len(backups) == 1 and inspect(backups[0])["schema_version"] == "1"
     assert c2.runner.run("sync_catalog").status == "succeeded"
     c2.engine.dispose()

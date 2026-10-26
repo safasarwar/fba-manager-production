@@ -45,7 +45,7 @@ def build_container(settings: Settings, sleep: Callable[[float], None] = time.sl
     engine = make_engine(settings.resolved_database_url)
     init_db(engine, settings.data_source, backup_dir=settings.resolved_backup_dir)
     sf = make_session_factory(engine)
-    clients = ClientFactory(settings)
+    clients = ClientFactory(settings, sf)
     notifier = Notifier(settings)
     runner = JobRunner(sf, settings, clients, notifier, JOBS, sleep=sleep)
     return Container(settings, engine, sf, clients, notifier, runner, AuthService(sf, settings))

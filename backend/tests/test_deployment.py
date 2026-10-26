@@ -60,7 +60,7 @@ def test_locked_build_cannot_create_an_sp_api_client(tmp_path, monkeypatch):
     lock.write_text("x")
     monkeypatch.setattr(config_module, "MOCK_LOCK_FILE", lock)  # ...then the image lock applies
     with pytest.raises(IntegrationNotConfigured, match="mock-locked"):
-        build_sp_api_http_client(s)
+        build_sp_api_http_client(s, limiter=None)   # refused before the limiter is used
 
 
 LOOPBACK = ("127.", "::1", "localhost")

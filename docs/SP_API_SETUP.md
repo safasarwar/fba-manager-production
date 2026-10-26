@@ -83,7 +83,7 @@ cd backend
 | `listings` (default) | `GET /listings/2021-08-01/items/{SP_API_SELLER_ID}?marketplaceIds=ATVPDKIKX0DER&includedData=summaries&pageSize=1` | Inventory and Order Tracking |
 | `inventory` | `GET /fba/inventory/v1/summaries?granularityType=Marketplace&granularityId=ATVPDKIKX0DER&marketplaceIds=ATVPDKIKX0DER&details=true` | Amazon Fulfillment |
 
-It never calls the Orders API and never requests buyer or recipient data. It prints statuses, request IDs and record counts only. It doesn't touch the database or the jobs.
+It never calls the Orders API and never requests buyer or recipient data. It prints statuses, request IDs and record counts only. It doesn't touch the jobs. With `--confirm` it opens the configured database (creating or migrating it with a backup if needed) **only** to share the SP-API rate limits with the running app. It writes nothing else there. Without `--confirm` nothing is opened.
 
 | Exit | Meaning |
 |---|---|
@@ -103,7 +103,7 @@ A pass covers **one operation and one role only**. Amazon's sandbox is a protoco
 
 * **Real response formats are unverified.** The models and mapping follow Amazon's documentation; every assumption is listed in [SP_API_SCHEMA_ASSUMPTIONS.md](SP_API_SCHEMA_ASSUMPTIONS.md). That includes the business meaning of `proceeds.grandTotal`, which is therefore never shown as revenue.
 * **The order backfill takes time.** The first sync covers 60 days. `searchOrders` allows a burst of 20 calls, then roughly one every 3 minutes, at up to 100 orders per page. A large backfill therefore spans several runs, each ending as `partial` with progress saved. Real duration depends on the account's order volume and Amazon's actual limits for it, and hasn't been measured.
-* **Rate limits are tracked per process.** Two processes syncing at once may be throttled; this is handled by bounded retries and the `partial` outcome, not prevented.
+* **Rate limits are shared through the database** by every process using it: the API server, the scheduler and `sp-api-check`. See `SP_API_SYNC_RECOVERY.md`. Separate installations on the same seller account don't coordinate.
 * **Database migrations are needed.** Existing SQLite files keep their original column rules because there are no migrations yet (Alembic is planned). A live database must start fresh, and a hosted Postgres database needs proper migrations first.
 * **Pricing and account-health integrations are missing.** In live mode these jobs fail clearly with "not implemented". They don't fall back to mock data.
 * **Listings cap.** `searchListingsItems` pages through at most 1,000 SKUs; larger catalogs would need the Reports API.

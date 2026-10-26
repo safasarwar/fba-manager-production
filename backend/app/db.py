@@ -78,6 +78,12 @@ def _add_column(table: str, column: str, ddl_type: str) -> Callable[[Connection]
     return migrate
 
 
+def _create_table(table: str) -> Callable[[Connection], None]:
+    def migrate(conn: Connection) -> None:  # idempotent: create_all may already have made it
+        Base.metadata.tables[table].create(conn, checkfirst=True)
+    return migrate
+
+
 # Ordered schema migrations: (version, description, fn(connection)). Version 1 is the baseline
 # schema created by `create_all` up to release 0.1.x. To change the schema later: append
 # (N, "...", fn) where fn issues ALTER TABLE / data fixes against an EXISTING database; new
@@ -86,6 +92,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "baseline schema (release 0.1.x)", lambda conn: None),
     (2, "job_runs.lock_owner (abandoned-run recovery)",
      _add_column("job_runs", "lock_owner", "VARCHAR(64)")),
+    (3, "api_rate_limits (rate limits shared between processes)", _create_table("api_rate_limits")),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 

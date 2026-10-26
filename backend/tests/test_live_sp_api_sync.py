@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from app.container import build_container
 from app.db import utcnow
-from app.integrations.sp_api.http import build_sp_api_http_client
+from app.integrations.sp_api.http import SharedRateLimiter, build_sp_api_http_client
 from app.integrations.sp_api.reader import ORDERS_INCLUDED_DATA, SpApiReader
 from app.jobs import live_sp_api
 from app.models import (
@@ -111,7 +111,9 @@ def live(tmp_path):
     s = make_settings(tmp_path, app_mode="live", job_retry_base_seconds=0, **FAKE_CREDS)
     c = build_container(s, sleep=lambda _s: None)
     amazon, ft = FakeAmazon(), FakeTime()
-    http = build_sp_api_http_client(s, transport=httpx.MockTransport(amazon.handle),
+    http = build_sp_api_http_client(s, limiter=SharedRateLimiter(c.session_factory, clock=ft.clock,
+                                                                 sleep=ft.sleep),
+                                    transport=httpx.MockTransport(amazon.handle),
                                     lwa_transport=httpx.MockTransport(amazon.handle),
                                     clock=ft.clock, sleep=ft.sleep, rng=lambda: 1.0)
     c.clients._reader = SpApiReader(http, s)

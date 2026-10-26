@@ -71,9 +71,27 @@ The dashboard says revenue isn't shown for live data.
 
 ## Retries
 
-* The SP-API client retries 429, 5xx and network errors a bounded number of times (`SP_API_MAX_RETRIES`, default 4), within its wait budget.
+* The SP-API client retries 429, 5xx and network errors a bounded number of times (`SP_API_MAX_RETRIES`, default 4), within its wait budget. A 429 is retried only after the shared limiter's wait (see below), and only if that wait fits the budget.
 * These errors are marked `job_retry = False`, so the job runner doesn't start another round of retries in the same run. A persistent 5xx therefore costs at most 5 requests per run, not 15.
 * The scheduler waits a full job interval after a `failed`, `suspect` or `partial` run before trying again.
+
+## Rate limits shared between processes
+
+The API server (**Run now**), the scheduler and `sp-api-check --confirm` all use **one allowance per operation**. It's stored in the database table `api_rate_limits`, never in a process's memory, so a restarted process or a second one can't assume capacity that's already been used.
+
+* **Buckets:** one per SP-API operation (`sp_api:searchOrders`, `sp_api:searchListingsItems`, `sp_api:getInventorySummaries`). Each starts with Amazon's documented default rate and burst. Operations never block each other. One database belongs to one seller account and app, which is the scope Amazon applies its limits to.
+* **Before each request**, one short transaction refills the bucket for the time that has passed and works out the wait: either the bucket is empty, or the operation is blocked after a 429.
+  * If the wait is longer than `SP_API_MAX_WAIT_SECONDS`, nothing is reserved and the sync pauses with progress saved (`partial`).
+  * Otherwise a token is reserved with a compare-and-set, so two processes can never take the same capacity, and the transaction is committed.
+  * Only then does the client wait. No database transaction is held open while waiting or during the request.
+* **Response headers:** `x-amzn-RateLimit-Limit` (requests per second) updates the stored rate for every process; missing or invalid values are ignored. Amazon doesn't report burst sizes, so the documented defaults are kept.
+* **HTTP 429:** the bucket is emptied and the operation is blocked for **every process**:
+  * until `Retry-After` (seconds or an HTTP date, capped at 1 hour);
+  * or, without a usable header, for one refill interval or the client's backoff delay, whichever is longer.
+  * The retry then waits in the limiter. For `searchOrders` the refill interval (about 3 minutes) exceeds the 120 s budget, so the run pauses instead of sending a retry that is bound to fail.
+* **Failing safe:** if the shared state can't be read or written (database error, a lock held too long, or a reservation that keeps losing to other processes), **no request is sent**. The call fails as a rate-limit error and the sync pauses. There's no fallback to a per-process limiter.
+* **Cancellation:** waiting for a slot happens in slices of 1 s inside jobs. A stop request, watchdog timeout or lost lock ends the wait, nothing is sent, and the reserved slot is returned.
+* **Stale state and crashes:** time is the computer's clock. A process that crashed after reserving a slot only makes the others wait until the bucket refills. An expired 429 block is ignored, and if the clock moves backwards no refill credit is given.
 
 ## Cancellation (timeouts, stop requests, lost locks)
 
@@ -85,5 +103,5 @@ The dashboard says revenue isn't shown for live data.
 
 * **Unverified formats.** Response formats come from Amazon's documentation and haven't been checked against real responses (see `SP_API_SCHEMA_ASSUMPTIONS.md`).
 * **Token re-use assumption.** Requests made with a `paginationToken` re-send the original filters; Amazon documents only that `includedData` may change between pages.
-* **Rate limits are tracked per process.** Two processes syncing at once may be throttled; this is handled by retries and the `partial` outcome.
+* **Rate limits are shared only between processes on the same database file.** Two separate installations using the same seller account and app don't coordinate. The limits also assume the machine's clock is reasonably accurate.
 * **No schema migrations.** Existing SQLite files keep their original column constraints, because `create_all` doesn't alter tables. A live database should start fresh, and Alembic migrations are still to do.

@@ -25,6 +25,7 @@ from app.integrations.sp_api.auth import (
     TokenEndpointOnlyTransport,
 )
 from app.integrations.sp_api.http import (
+    SharedRateLimiter,
     OPERATIONS,
     ReadOnlyTransport,
     ReadOnlyViolation,
@@ -35,6 +36,7 @@ from app.integrations.sp_api.http import (
     SpApiUnexpectedResponse,
     build_sp_api_http_client,
 )
+from app.db import init_db, make_engine, make_session_factory
 from app.redaction import REDACTED, RedactingFormatter, redact
 from tests.conftest import make_settings
 
@@ -94,8 +96,16 @@ def make_client(tmp_path, amazon: Amazon, ft: FakeTime | None = None, **settings
                       sp_api_lwa_client_secret=CLIENT_SECRET, sp_api_refresh_token=REFRESH,
                       **settings)
     return build_sp_api_http_client(
-        s, transport=httpx.MockTransport(amazon.sp), lwa_transport=httpx.MockTransport(amazon.lwa),
-        clock=ft.clock, sleep=ft.sleep, rng=lambda: 1.0)
+        s, limiter=shared_limiter(s, ft), transport=httpx.MockTransport(amazon.sp),
+        lwa_transport=httpx.MockTransport(amazon.lwa), clock=ft.clock, sleep=ft.sleep,
+        rng=lambda: 1.0)
+
+
+def shared_limiter(s, ft: FakeTime) -> SharedRateLimiter:
+    """The database-backed limiter on a temporary database (fake time doubles as wall clock)."""
+    engine = make_engine(s.resolved_database_url)
+    init_db(engine, s.data_source)
+    return SharedRateLimiter(make_session_factory(engine), clock=ft.clock, sleep=ft.sleep)
 
 
 def err(code: str, message: str, details: str = "") -> dict:
@@ -375,7 +385,7 @@ def test_redirects_are_not_followed(tmp_path):
 def test_missing_credentials_name_the_variables_not_values(tmp_path):
     s = make_settings(tmp_path, app_mode="live", sp_api_lwa_client_id=CLIENT_ID)
     with pytest.raises(IntegrationNotConfigured) as exc:
-        build_sp_api_http_client(s)
+        build_sp_api_http_client(s, limiter=None)   # refused before the limiter is used
     assert "SP_API_LWA_CLIENT_SECRET" in str(exc.value) and CLIENT_ID not in str(exc.value)
 
 

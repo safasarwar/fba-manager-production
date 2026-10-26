@@ -66,7 +66,7 @@ Key rules, enforced in code and covered by tests:
 |---|---|
 | Unintended live changes (wrong price, budget blow-up) | Triple switch + per-scope allow list, dry run by default, floor/ceiling + max % change + margin checks, audit of every attempt, read-back verification before reporting success (Phases 4–5), human approval queue |
 | Mock data mistaken for live data | Separate DB per mode, DB pinned to mode, `data_source` on every row, `MOCK` prefixes on IDs, banner + header in the UI |
-| SP-API / Ads API throttling and quota | Per-operation rate limiter, transient-only retries with backoff, Reports API for bulk data |
+| SP-API / Ads API throttling and quota | Per-operation rate limits shared by all processes through the database, 429 / `Retry-After` blocks for every process, transient-only retries, Reports API for bulk data |
 | Access approval delays (developer registration, role approval, Ads API access) | Start the application early; build against recorded fixtures |
 | Credential leakage | Env vars only, `.env` git-ignored, `SecretStr`, secrets never logged or returned by `/api/status`; secrets manager in Phase 7 |
 | Amazon policy (automated pricing/listing rules, data protection policy) | Stay within approved roles, no buyer PII storage, keep audit trail |

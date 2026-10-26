@@ -285,6 +285,21 @@ class JobRun(Base):
     lock_owner: Mapped[str | None] = mapped_column(String(64))
 
 
+class ApiRateLimit(Base):
+    """Shared token bucket for one rate-limited API operation (see SharedRateLimiter in
+    app/integrations/sp_api/http.py). Every process using this database draws from it. Times are
+    wall-clock epoch seconds; `version` makes each update a compare-and-set."""
+
+    __tablename__ = "api_rate_limits"
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)  # e.g. "sp_api:searchOrders"
+    rate: Mapped[float] = mapped_column(Float)         # requests per second
+    burst: Mapped[int] = mapped_column(Integer)
+    tokens: Mapped[float] = mapped_column(Float)       # may be negative: reserved, still waiting
+    updated_at: Mapped[float] = mapped_column(Float)
+    blocked_until: Mapped[float | None] = mapped_column(Float)  # after a 429 / Retry-After
+    version: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class JobLock(Base):
     """One row per running job (or per-SKU price change). The primary key makes concurrent
     acquisition impossible; the holder renews `expires_at` while it works (app/locks.py)."""
