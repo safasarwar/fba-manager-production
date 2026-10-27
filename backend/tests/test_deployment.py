@@ -270,7 +270,7 @@ def test_restore_round_trip_keeps_a_safety_copy(seeded):
         db.query(Alert).delete()
         db.commit()
     seeded.engine.dispose()
-    safety = restore_database(backup, _db_file(s), "mock", s.resolved_backup_dir)
+    safety = restore_database(backup, _db_file(s), "mock", s.resolved_backup_dir).safety_backup
     assert inspect(_db_file(s))["counts"]["alerts"] > 0          # data back
     assert inspect(safety)["counts"]["alerts"] == 0               # replaced DB was kept
 

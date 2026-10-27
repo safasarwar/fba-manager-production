@@ -21,7 +21,10 @@ User management (passwords are prompted for, never passed as arguments):
 Database (SQLite):
   db-info                show path, integrity, data mode, schema version and row counts
   backup-db [--dest DIR] write a verified backup (default BACKUP_DIR, keeps BACKUP_KEEP)
-  restore-db FILE --yes  OFFLINE ONLY (stop the app first): restore a verified backup; the
+  restore-db FILE --yes  OFFLINE ONLY (stop the app first - it is refused while the API server,
+                         scheduler or anything else has the database open): restore a verified
+                         backup in place; all users must sign in again; current accounts,
+                         audit history, rate limits and lockouts are kept; the
                          current database is backed up first
 
 SP-API (read-only; never run without the account owner's approval):
@@ -69,7 +72,14 @@ def _read_password(from_stdin: bool) -> str:
 def _db_command(settings, args) -> int:
     from pathlib import Path
 
-    from app.backup import BackupError, backup_database, inspect, restore_database, sqlite_path
+    from app.backup import (
+        BackupError,
+        DatabaseInUse,
+        backup_database,
+        inspect,
+        restore_database,
+        sqlite_path,
+    )
 
     db = sqlite_path(settings.resolved_database_url)
     if db is None:
@@ -91,14 +101,47 @@ def _db_command(settings, args) -> int:
                 print("restore-db replaces the database. Stop the app first, then re-run with "
                       "--yes.", file=sys.stderr)
                 return 2
-            safety = restore_database(Path(args.file), db, settings.data_source,
-                                      settings.resolved_backup_dir)
-            _print({"restored_from": args.file, "previous_database_saved_to": str(safety),
-                    **inspect(db)})
+            r = restore_database(Path(args.file), db, settings.data_source,
+                                 settings.resolved_backup_dir, actor=f"cli:{getpass.getuser()}")
+            try:
+                info = inspect(db)
+            except Exception as e:  # noqa: BLE001 - the restore itself succeeded
+                info = {"inspect_error": f"{type(e).__name__}: {e}"}
+            _print({"restored_from": args.file,
+                    "previous_database_saved_to": str(r.safety_backup) if r.safety_backup
+                    else None,
+                    "sessions_revoked": r.sessions_revoked,
+                    "kept_current": {"users": r.users_preserved,
+                                     "audit_rows": r.audit_rows_preserved,
+                                     "price_changes_last_24h": r.price_changes_24h,
+                                     "rate_limits": r.rate_limits_carried,
+                                     "login_throttles": r.throttles_carried},
+                    "backup_only_users_not_restored": r.backup_only_users,
+                    "audit_id": r.audit_id, **info})
+            print("Restored. Everyone must sign in again. Start the app as usual: pending "
+                  "schema migrations run at start, after a backup.", file=sys.stderr)
+    except DatabaseInUse as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_DB_IN_USE
     except BackupError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        # Ctrl+C can land anywhere, even while restore_database is reporting an error, so it is
+        # handled here. An unfinished copy is rolled back by SQLite (one transaction).
+        if args.cmd != "restore-db":
+            raise
+        backups = sorted(settings.resolved_backup_dir.glob(f"{db.stem}-pre-restore-*.db"))
+        where = (f"The most recent safety copy is {backups[-1]} - check its time stamp: if it "
+                 "is older than this attempt, none was written for it." if backups else
+                 "No safety copy was written.")
+        print("Interrupted. An unfinished restore is rolled back by SQLite, so the database "
+              f"should be exactly as before - check with `db-info`. {where}", file=sys.stderr)
+        return EXIT_INTERRUPTED  # defined below with the scheduler commands
     return 0
+
+
+EXIT_DB_IN_USE = 3  # restore-db: the database is open elsewhere; nothing was changed
 
 
 USER_COMMANDS = {"create-user", "set-password", "set-role", "deactivate", "activate", "unlock",
