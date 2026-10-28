@@ -4,8 +4,9 @@ Every price change request produces exactly one audit row, whatever the outcome:
   no_change   - requested price equals the current price, nothing sent
   rejected    - failed guardrails (price configuration, min/max price, max % change, daily
                 limit) or another change for the same SKU is in progress
-  proposed    - dry run, nothing sent
-  blocked     - refused by the mutation guard, nothing sent
+  proposed    - dry run, nothing sent; records the account-health gate state, but does NOT
+                authorize a real change (that is checked again when one is requested)
+  blocked     - refused by the mutation guard or the account-health gate, nothing sent
   failed      - the integration raised; state unknown -> no DB change
   unconfirmed - the API answered but did not confirm; no DB change
   applied     - confirmed by the integration; DB updated in the SAME transaction as this row
@@ -13,9 +14,11 @@ Every price change request produces exactly one audit row, whatever the outcome:
 Guardrails fail closed: a SKU without a valid floor, ceiling or known current price cannot be
 changed. A non-dry-run change holds a per-SKU claim (an expiring lock in job_locks) from final
 validation until it is recorded, so two concurrent requests can never both validate against the
-same price or both use up the same daily allowance. The claim is renewed while the
-integration call is in flight, no database transaction is open during that call, and the final
-save is a compare-and-set that never overwrites a stored price that changed meanwhile.
+same price or both use up the same daily allowance. The account-health gate
+(app/health_gate.py) is checked before the claim is taken and again under the claim, just
+before the integration call (whose client checks it once more itself). The claim is renewed
+while the integration call is in flight, no database transaction is open during that call, and
+the final save is a compare-and-set that never overwrites a stored price that changed meanwhile.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from app import locks
 from app.audit import add_audit, log_audit, record_audit
 from app.config import Settings
 from app.db import utcnow
+from app.health_gate import AccountHealthBlocked, evaluate_safely, require_healthy
 from app.integrations.base import IntegrationError, SellingPartnerApi
 from app.jobs.runner import LockHeartbeat
 from app.models import AuditLog, PriceSnapshot, Product
@@ -67,6 +71,7 @@ class PriceChangeOutcome:
     audit_id: int
     request_id: str | None = None
     is_mock: bool = True
+    health_gate: dict | None = None  # the account-health gate state (dry runs and real changes)
 
 
 def latest_prices(session: Session) -> dict[str, PriceSnapshot]:
@@ -147,6 +152,10 @@ def validate_daily_limit(session: Session, p: Product, new_price: float,
             f"exceed PRICE_MAX_DAILY_CHANGE_PCT={settings.price_max_daily_change_pct}")
 
 
+def _gate_details(e: MutationBlocked) -> dict:
+    return {"health_gate": e.result.to_dict()} if isinstance(e, AccountHealthBlocked) else {}
+
+
 def _load_sellable(session: Session, sku: str) -> Product:
     product = session.scalar(select(Product).where(Product.sku == sku))
     if product is None or product.is_parent:
@@ -202,15 +211,22 @@ def change_price(
         check(session, product)
 
         if dry_run:
-            aid = audit("proposed", old)
-            return PriceChangeOutcome(sku, "proposed", old, new_price,
-                                      "Dry run - nothing was sent.", aid, is_mock=settings.is_mock)
+            gate = evaluate_safely(session_factory, settings).to_dict()
+            aid = audit("proposed", old, health_gate=gate, authorizes_real_change=False)
+            msg = ("Dry run - nothing was sent. It does not authorize a real change: account "
+                   "health is checked again when one is requested.")
+            if not gate["allows_mutation"]:
+                msg += (f" A real change is currently blocked: account health is "
+                        f"{gate['state']} ({gate['reason']}).")
+            return PriceChangeOutcome(sku, "proposed", old, new_price, msg, aid,
+                                      is_mock=settings.is_mock, health_gate=gate)
 
         try:
             check_live_actor(settings, "pricing", role=actor_role, mfa_verified=actor_mfa_verified)
             check_mutation_allowed(settings, "pricing")
+            require_healthy(session_factory, settings, "pricing")
         except MutationBlocked as e:
-            audit("blocked", old, error=e.reason)
+            audit("blocked", old, error=e.reason, **_gate_details(e))
             raise
         product_id = product.id
 
@@ -239,9 +255,17 @@ def change_price(
             msg = f"The price-change claim for {sku} was lost; nothing was sent"
             audit("rejected", old, error=msg)
             raise PriceChangeConflict(msg)
+        try:  # health may have changed while waiting for the claim: decide again, last thing
+            gate = require_healthy(session_factory, settings, "pricing").to_dict()
+        except AccountHealthBlocked as e:
+            audit("blocked", old, error=e.reason, under_claim=True, **_gate_details(e))
+            raise
 
         try:
             result = get_sp_api().update_price(sku, new_price)
+        except MutationBlocked as e:  # refused by the integration's own check: nothing sent
+            audit("blocked", old, error=e.reason, **_gate_details(e))
+            raise
         except IntegrationError as e:
             audit("failed", old, error=f"{type(e).__name__}: {e}")
             raise
@@ -264,14 +288,14 @@ def change_price(
                         "was not overwritten - the next catalog sync reconciles it"}
             row = add_audit(session, **fields("applied", old, request_id=result.request_id,
                                               message=result.message, is_mock=result.is_mock,
-                                              **extra))
+                                              health_gate=gate, **extra))
             session.commit()
             log_audit(row)
         if n != 1:
             log.warning("price change for %s confirmed, but the stored price had changed "
                         "meanwhile; local price left as is (audit #%d)", sku, row.id)
         return PriceChangeOutcome(sku, "applied", old, new_price, result.message, row.id,
-                                  result.request_id, result.is_mock)
+                                  result.request_id, result.is_mock, gate)
     finally:
         keeper.stop()
         locks.release(session_factory, claim, owner)

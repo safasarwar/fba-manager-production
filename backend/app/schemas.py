@@ -109,6 +109,7 @@ class PriceChangeOut(BaseModel):
     audit_id: int
     request_id: str | None
     is_mock: bool
+    health_gate: dict | None = None  # account-health gate state (app/health_gate.py)
 
 
 class AccountHealthOut(ORM):

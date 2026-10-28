@@ -5,6 +5,7 @@ Live mode: a mutation is allowed only when ALL of the following hold:
   1. LIVE_MUTATIONS_ENABLED=true
   2. LIVE_MUTATIONS_ACK equals the exact acknowledgement phrase
   3. the mutation's scope (pricing / ppc / listings / inventory) is in LIVE_MUTATION_SCOPES
+In BOTH modes the account-health gate (app/health_gate.py) must also allow it.
 """
 
 from __future__ import annotations

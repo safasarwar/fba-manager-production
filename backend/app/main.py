@@ -17,6 +17,7 @@ from app.api.routes import public_router, router
 from app.auth.bootstrap import bootstrap_users
 from app.config import Settings, get_settings
 from app.container import Container, build_container
+from app.health_gate import AccountHealthBlocked
 from app.integrations.base import (
     IntegrationError,
     IntegrationNotConfigured,
@@ -103,6 +104,12 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     def err(status: int, kind: str, exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=status, content={
             "error": kind, "detail": str(exc), "mode": settings.app_mode.value})
+
+    @app.exception_handler(AccountHealthBlocked)
+    async def _health_blocked(_r, e: AccountHealthBlocked):
+        return JSONResponse(status_code=403, content={
+            "error": "account_health_blocked", "detail": str(e),
+            "mode": settings.app_mode.value, "health_gate": e.result.to_dict()})
 
     @app.exception_handler(MutationBlocked)
     async def _blocked(_r, e: MutationBlocked):

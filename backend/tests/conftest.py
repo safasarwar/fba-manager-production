@@ -32,6 +32,24 @@ ARMED = dict(live_mutations_enabled=True, live_mutations_ack=LIVE_MUTATIONS_ACK_
              live_mutation_scopes="pricing")
 
 
+def record_health(c: Container, status: str = "healthy", captured_at=None,
+                  data_source: str | None = None, **metrics) -> int:
+    """Write an account-health snapshot into a TEST database (the gate reads only these)."""
+    from app.db import utcnow
+    from app.models import AccountHealthSnapshot
+
+    values = dict(account_health_rating=700, order_defect_rate=0.003,
+                  negative_feedback_rate=0.002, a_to_z_claim_rate=0.001, chargeback_rate=0.0,
+                  policy_violations=0, ip_complaints=0, listing_suppressions=0)
+    values.update(metrics)
+    with c.session_factory() as s:
+        snap = AccountHealthSnapshot(captured_at=captured_at or utcnow(), status=status,
+                                     data_source=data_source or c.settings.data_source, **values)
+        s.add(snap)
+        s.commit()
+        return snap.id
+
+
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     return make_settings(tmp_path)

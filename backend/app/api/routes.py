@@ -21,6 +21,7 @@ from app.auth.deps import require
 from app.auth.service import AuthContext, has_permission
 from app.container import Container
 from app.db import utcnow
+from app.health_gate import evaluate_safely
 from app.jobs.runner import UnknownJobError
 from app.models import AccountHealthSnapshot, Alert, AuditLog, JobRun, Order, Product
 from app.schemas import (
@@ -173,11 +174,14 @@ def price_change(sku: str, body: PriceChangeIn, c: Container = Depends(get_conta
 
 
 @router.get("/account-health")
-def account_health(s: Session = Depends(get_session)):
+def account_health(s: Session = Depends(get_session), c: Container = Depends(get_container)):
+    """`gate`: whether a real marketplace change would be allowed now (app/health_gate.py)."""
     rows = s.scalars(select(AccountHealthSnapshot)
                      .order_by(AccountHealthSnapshot.captured_at.desc()).limit(30)).all()
     return {"latest": AccountHealthOut.model_validate(rows[0]) if rows else None,
-            "history": [AccountHealthOut.model_validate(r) for r in rows]}
+            "history": [AccountHealthOut.model_validate(r) for r in rows],
+            "gate": evaluate_safely(c.session_factory, c.settings,
+                                    c.runner.registry).to_dict()}
 
 
 # --- ppc -----------------------------------------------------------------------------------

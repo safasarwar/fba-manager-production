@@ -5,7 +5,7 @@ from app.integrations.base import MutationResult
 from app.models import AuditLog, Product
 from app.safety import MutationBlocked
 from app.services.pricing import PriceValidationError, UnconfirmedMutation, change_price
-from tests.conftest import ARMED, FAKE_SP_CREDS, make_settings
+from tests.conftest import ARMED, FAKE_SP_CREDS, make_settings, record_health
 
 SKU = "MOCK-YOGA-M"  # base price 39.99, floor 33.99, ceiling 47.99
 
@@ -106,6 +106,7 @@ def test_unconfirmed_live_write_is_not_reported_as_success(tmp_path):
     from app.container import build_container
     c = build_container(make_settings(tmp_path, app_mode="live", **FAKE_SP_CREDS, **ARMED))
     _live_product(c)
+    record_health(c)  # a test-only healthy "live" snapshot: the gate must not be what stops it
     api = RecordingApi(confirmed=False)
     with pytest.raises(UnconfirmedMutation):
         change_price(c.session_factory, c.settings, lambda: api, sku=SKU, new_price=40.99,

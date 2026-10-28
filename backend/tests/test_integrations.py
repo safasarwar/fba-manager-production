@@ -6,6 +6,7 @@ from app.integrations.ads_api.mock import MockAdvertisingApi
 from app.integrations.base import IntegrationNotConfigured, LiveIntegrationNotImplemented
 from app.integrations.factory import ClientFactory
 from app.integrations.sp_api.mock import MockSellingPartnerApi
+from app.safety import MutationBlocked
 from tests.conftest import FAKE_SP_CREDS, make_settings
 
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
@@ -56,6 +57,8 @@ def test_live_clients_never_return_data(tmp_path):
     api = ClientFactory(make_settings(tmp_path, app_mode="live", **FAKE_SP_CREDS)).sp_api()
     assert api.is_mock is False
     for call in (api.list_catalog, api.get_inventory, api.get_account_health,
-                 lambda: api.list_orders(NOW, NOW), lambda: api.update_price("X", 1.0)):
+                 lambda: api.list_orders(NOW, NOW)):
         with pytest.raises(LiveIntegrationNotImplemented, match="No data was fetched"):
             call()
+    with pytest.raises(MutationBlocked):  # a write is refused before it reaches the client
+        api.update_price("X", 1.0)

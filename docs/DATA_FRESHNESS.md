@@ -35,6 +35,38 @@ Skipped (`skipped_locked` / `skipped_duplicate`) and still-running jobs don't co
 
 **Note on the demo database.** Its jobs last ran when it was seeded or synced, so it correctly shows as stale until the jobs run again (Automation → Run now, or a scheduler pass).
 
+## Account-health gate (no changes unless health is verified)
+
+A real marketplace change (today only price changes) is sent only when account health is verifiably healthy. The rules live in one place, `backend/app/health_gate.py`. They apply in **mock and live mode** and read only the local database: the account-health snapshots that `check_account_health` writes, and that job's run history. The gate never contacts Amazon.
+
+| State | When | Real changes |
+|---|---|---|
+| `healthy` | The **latest** snapshot is from the current mode, valid, not dated in the future (5 min of clock skew allowed) and at most 12 h old (2× the 360-minute interval, the same limit as above). Its status is `healthy`, it reports no IP complaints, and no failed or suspect health check started after it was taken. | allowed |
+| `unhealthy` | Status `at_risk` or `critical`, or one or more IP complaints | blocked |
+| `stale` | Older than 12 h | blocked |
+| `missing` | No snapshot has ever been recorded | blocked |
+| `unverifiable` | The latest snapshot is from another mode, incomplete, invalid or dated in the future; a later health check failed; the job has no schedule to judge freshness by; or **any error** while checking | blocked |
+
+Policy violations and suppressed listings raise alerts but don't block on their own.
+
+* **Where it is checked.** In `change_price`, before the per-SKU claim is taken, and again under the claim just before the change is sent. The SP-API client the app hands out (`ClientFactory.sp_api()`) also checks it in `update_price` itself, so no other caller can skip it. A test makes sure nothing else in the app calls `update_price` or builds an unwrapped client.
+* **When blocked,** nothing is sent and nothing is saved. The API answers **403** with `"error": "account_health_blocked"`, a `detail` message and a structured `health_gate` object (`state`, `reason`, `snapshot_id`, `captured_at`, …). The request is audited as `blocked`, with the same `health_gate` details. If even that audit row can't be written, the request fails and still nothing is sent.
+* **Dry runs** still work while blocked. They record the gate's state in their response and audit row, and say plainly that they **don't authorize a real change**: the gate is checked again when one is requested.
+* **Applied changes** record the snapshot that allowed them (`health_gate` in the audit details).
+* **Never blocked:** the health check itself and every read-only sync. Running `check_account_health` (Automation → Run now, or the scheduler) is how a blocked account becomes unblocked once health is good again.
+* `GET /api/account-health` returns the current gate state as `gate`. The dashboard doesn't show it yet.
+* **There is no override and no exception for remedial changes.** A global emergency stop is a separate, future step.
+
+**Limitations.**
+* **Live mode has no account-health integration yet** (`get_account_health` isn't implemented), so it never has a live snapshot and the gate always blocks there. A mock snapshot never counts for live mode.
+* **Every limit in this gate is defined by this application, not by Amazon.** None of them has been verified against official Amazon policy, and meeting them doesn't mean an account complies with Amazon's policies:
+  * **The 12-hour freshness limit** is an app safeguard (2× the health check's interval), not an Amazon policy threshold.
+  * **Blocking on IP complaints** is an app safeguard. It doesn't reflect how Amazon classifies account health.
+  * **The 5-minute clock-skew allowance** is a technical tolerance for clock differences, not an Amazon rule.
+  * **The `healthy` / `at_risk` / `critical` thresholds** (rating below 250 or 200, ODR at or above 0.75% or 1%) are this app's own conservative rules. They haven't been checked against Amazon's official rating bands.
+* The gate is one safeguard among several. It **does not make live operation production-ready**: live changes still need the three live switches, an admin with two-factor authentication (not built yet), and live integrations that don't exist yet.
+* Restoring an older backup brings back its older health snapshot, which will usually be stale or out of date. Changes stay blocked until a fresh health check runs.
+
 ## Reorder recommendations
 
 Implemented in `backend/app/services/inventory.py` (`replenishment_decision`). Defaults: lead time 30 days, safety 14, target cover 60.
