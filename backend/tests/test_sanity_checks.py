@@ -150,8 +150,12 @@ def test_suspect_alert_resolves_after_a_good_run(seeded):
 
 
 def test_scheduler_waits_an_interval_after_a_suspect_run(seeded):
-    # Run history uses the real clock, so age the seed's pricing runs instead of faking "now".
+    # Run history uses the real clock: make every seed run recent (the seeded template is made
+    # once per session, possibly longer ago than the shortest job interval), then age only the
+    # pricing runs instead of faking "now".
     with seeded.session_factory() as s:
+        for run in s.scalars(select(JobRun)):
+            run.started_at = utcnow()
         for run in s.scalars(select(JobRun).where(JobRun.job_name == "sync_pricing")):
             run.started_at = run.started_at - timedelta(hours=2)
         s.commit()

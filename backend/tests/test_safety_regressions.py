@@ -31,10 +31,19 @@ from app.integrations.sp_api.http import (
 )
 from app.jobs import live_sp_api
 from app.jobs.runner import JobDefinition, JobRunner
-from app.models import AuditLog, InventorySnapshot, JobLock, JobRun, Order, Product, SyncState
+from app.models import (
+    AuditLog,
+    InventorySnapshot,
+    JobLock,
+    JobRun,
+    Order,
+    PriceOperation,
+    Product,
+    SyncState,
+)
 from app.services import pricing
-from app.services.pricing import change_price
-from tests.conftest import make_settings
+from app.services.pricing import PriceChangeConflict, UnconfirmedMutation, change_price
+from tests.conftest import ReadsBack, make_settings
 from tests.test_live_sp_api_sync import (
     FAKE_CREDS,
     inv,
@@ -191,7 +200,7 @@ def test_processes_starting_and_migrating_together_share_one_bucket(tmp_path):
     assert granted[5:] == pytest.approx([0.2 * (i + 1) for i in range(len(granted) - 5)])
     with engines[0].connect() as conn:
         assert conn.execute(text(
-            "select value from app_meta where key = 'schema_version'")).scalar() == "3"
+            "select value from app_meta where key = 'schema_version'")).scalar() == "4"
     for e in engines:
         e.dispose()
 
@@ -286,7 +295,7 @@ def test_failure_in_a_later_migration_keeps_earlier_ones_and_the_backup(tmp_path
     init_db(e, "mock", backup_dir=s.resolved_backup_dir)
     with e.connect() as conn:
         assert conn.execute(text(
-            "select value from app_meta where key = 'schema_version'")).scalar() == "3"
+            "select value from app_meta where key = 'schema_version'")).scalar() == "4"
     assert backup.exists()                                        # earlier backup untouched
     e.dispose()
 
@@ -346,9 +355,12 @@ SKU = "MOCK-YOGA-M"  # 39.99, floor 33.99, ceiling 47.99
 
 
 def test_expired_claim_cannot_let_an_older_request_overwrite_a_newer_price(seeded, monkeypatch):
-    """The first request's process freezes (its claim stops being renewed and expires); a second
-    request takes over and applies. When the first finally returns, its confirmed change must
-    not overwrite the newer stored price."""
+    """The first request's process freezes after sending (its claim stops being renewed and
+    expires). Since S2 its operation is then classified UNCERTAIN, so a second request for the
+    SKU is refused - nothing newer is sent while the first may still land - and the first's late
+    answer cannot overwrite anything or be recorded as applied: it stays uncertain until
+    verified. (Before S2 the second request was sent and applied, and only the compare-and-set
+    stopped the first from overwriting it; that save is covered by the next test.)"""
     monkeypatch.setattr(pricing, "CLAIM_TTL_SECONDS", 0.3)
     monkeypatch.setattr(pricing.LockHeartbeat, "start", lambda self, interval: None)  # frozen
     entered, release = threading.Event(), threading.Event()
@@ -363,28 +375,62 @@ def test_expired_claim_cannot_let_an_older_request_overwrite_a_newer_price(seede
 
     class SecondApi:
         is_mock = True
+        calls = 0
 
         def update_price(self, sku, price):
+            SecondApi.calls += 1
             return MutationResult(True, "REQ-2", "ok", is_mock=True)
 
     out = {}
-    t = threading.Thread(target=lambda: out.setdefault("first", change_price(
-        seeded.session_factory, seeded.settings, FirstApi, sku=SKU, new_price=41.99,
-        reason="first", actor="t", dry_run=False)))
+
+    def first():
+        try:
+            change_price(seeded.session_factory, seeded.settings, FirstApi, sku=SKU,
+                         new_price=41.99, reason="first", actor="t", dry_run=False)
+        except Exception as e:  # noqa: BLE001
+            out["first"] = e
+
+    t = threading.Thread(target=first)
     t.start()
     assert entered.wait(10)
     deadline = threading.Event()
     deadline.wait(0.5)                                    # the unrenewed claim has expired
-    second = change_price(seeded.session_factory, seeded.settings, SecondApi, sku=SKU,
-                          new_price=38.99, reason="second", actor="t", dry_run=False)
-    assert second.outcome == "applied"
+    with pytest.raises(PriceChangeConflict, match="unresolved"):
+        change_price(seeded.session_factory, seeded.settings, SecondApi, sku=SKU,
+                     new_price=38.99, reason="second", actor="t", dry_run=False)
+    assert SecondApi.calls == 0                           # nothing newer was sent
     release.set()
     t.join(10)
-    assert out["first"].outcome == "applied"              # Amazon did confirm it ...
+    assert isinstance(out["first"], UnconfirmedMutation)  # Amazon confirmed it, but too late
+    with seeded.session_factory() as s:
+        assert s.scalar(select(Product.current_price).where(Product.sku == SKU)) == 39.99
+        assert s.scalar(select(PriceOperation.state).where(PriceOperation.sku == SKU)
+                        ) == "uncertain"
+        assert s.scalar(select(AuditLog).where(AuditLog.action == "price_change",
+                                               AuditLog.outcome == "applied")) is None
+
+
+def test_a_confirmed_change_never_overwrites_a_price_that_changed_meanwhile(seeded):
+    """The final save is a compare-and-set: e.g. a catalog sync stored a new price while the
+    integration call was in flight."""
+    class SyncDuringCall(ReadsBack):
+        is_mock = True
+        shared = True   # passed as a class: one instance per call
+
+        def update_price(self, sku, price):
+            with seeded.engine.begin() as conn:
+                conn.execute(text("update products set current_price = 38.99 where sku = :s"),
+                             {"s": sku})
+            self.land(sku, price)
+            return MutationResult(True, "REQ-1", "ok", is_mock=True)
+
+    out = change_price(seeded.session_factory, seeded.settings, SyncDuringCall, sku=SKU,
+                       new_price=41.99, reason="t", actor="t", dry_run=False)
+    assert out.outcome == "applied"                       # Amazon did confirm it ...
     with seeded.session_factory() as s:
         assert s.scalar(select(Product.current_price).where(Product.sku == SKU)) == 38.99
-        first_audit = s.get(AuditLog, out["first"].audit_id)
-    assert first_audit.details["local_price_updated"] is False   # ... but it overwrote nothing
+        a = s.get(AuditLog, out.audit_id)
+    assert a.details["local_price_updated"] is False      # ... but it overwrote nothing
 
 
 # --- watchdog x recovery when the timeout cannot be recorded ---------------------------------

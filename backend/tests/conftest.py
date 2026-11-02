@@ -19,7 +19,8 @@ def make_settings(tmp_path, **overrides) -> Settings:
         job_retry_base_seconds=0,
         sp_api_lwa_client_id=None, sp_api_lwa_client_secret=None, sp_api_refresh_token=None,
         ads_api_client_id=None, ads_api_client_secret=None, ads_api_refresh_token=None,
-        ads_api_profile_id=None, notify_webhook_url=None,
+        ads_api_profile_id=None, notify_webhook_url=None, agent_central_api_key=None,
+        amazon_provider="sp_api",
         live_mutations_enabled=False, live_mutations_ack="", live_mutation_scopes="",
     )
     base.update(overrides)
@@ -48,6 +49,37 @@ def record_health(c: Container, status: str = "healthy", captured_at=None,
         s.add(snap)
         s.commit()
         return snap.id
+
+
+class ReadsBack:
+    """Mixin for test doubles of a write provider. Since S5a a provider's "confirmed" is not
+    proof: the app reads the price back and only a fresh, timestamped read-back showing the
+    requested price counts. A fake therefore has to make its effect visible: call
+    `self.land(sku, price)` for a write that really took effect (in the fake's world), and
+    get_pricing reports landed prices with a fresh observation time. Prices that never landed
+    are reported as unknown (no evidence). Fakes passed to change_price as a CLASS (one instance
+    per call) set `shared = True` so writer and reader share what landed."""
+
+    shared = False
+
+    def _landed(self) -> dict:
+        if self.shared:
+            if "_shared_landed" not in type(self).__dict__:
+                type(self)._shared_landed = {}
+            return type(self)._shared_landed
+        return self.__dict__.setdefault("_landed_prices", {})
+
+    def land(self, sku: str, price: float) -> None:
+        self._landed()[sku] = round(price, 2)
+
+    def get_pricing(self, skus):
+        from app.db import utcnow
+        from app.integrations.base import PriceQuoteDTO
+        landed = self._landed()
+        return [PriceQuoteDTO(sku=s, our_price=landed[s], buy_box_price=landed[s],
+                              lowest_competitor_price=None, has_buy_box=True, offer_count=1,
+                              observed_at=utcnow())
+                for s in skus if s in landed]
 
 
 @pytest.fixture

@@ -1,6 +1,7 @@
 """Behaviour found uncovered by the Phase 1 audit: concurrency, failure recovery, alert
 resolution, order status updates, and the guarded price workflow's edge cases."""
 
+import math
 import threading
 import time
 from collections import defaultdict
@@ -17,6 +18,7 @@ from app.jobs.runner import JobDefinition, JobRunner
 from app.jobs.scheduler import run_due
 from app.models import Alert, AuditLog, JobLock, JobRun, Order, Product
 from app.notifications import Notifier
+from app.services.inventory import compute_replenishment
 from app.services.pricing import PriceValidationError, change_price
 from app.services.reporting import order_summary
 from tests.conftest import make_settings
@@ -109,19 +111,62 @@ def _patch_sp_api(c, api):
     c.clients.sp_api = lambda: api
 
 
-def test_inventory_alert_resolves_when_stock_arrives(seeded):
-    base = seeded.clients.sp_api()
+RESTOCK_SKU = "MOCK-BOTL-20"  # out of stock in the mock catalog, so seeding raises its alert
+
+
+def _restock(c, cover_days: float) -> tuple[int, float]:
+    """Restock RESTOCK_SKU to `cover_days` of cover at its CURRENT sales rate and sync.
+
+    The rate is the 30-day average of the mock's daily orders, which are generated per calendar
+    day, so it differs from day to day. A fixed quantity can therefore land in a different
+    status band on a different day (900 units is exactly 150 days at the catalog's base 6.0/day:
+    the overstock limit). Returns (quantity, daily velocity)."""
+    with c.session_factory() as s:
+        before = next(r for r in compute_replenishment(s, c.settings) if r.sku == RESTOCK_SKU)
+        alert = s.scalar(select(Alert).where(Alert.dedupe_key == f"inventory:{RESTOCK_SKU}"))
+    assert before.status == "out_of_stock" and before.daily_velocity > 0
+    assert alert is not None and alert.status == "open" and alert.severity == "critical"
+    qty = math.ceil(before.daily_velocity * cover_days)
+    base = c.clients.sp_api()
 
     class Restocked(MockSellingPartnerApi):
         def get_inventory(self):
-            return [replace(i, fulfillable=900) if i.sku == "MOCK-BOTL-20" else i
+            return [replace(i, fulfillable=qty) if i.sku == RESTOCK_SKU else i
                     for i in super().get_inventory()]
 
-    _patch_sp_api(seeded, Restocked(base.seed, base.state.path))
-    assert seeded.runner.run("sync_inventory").status == "succeeded"
-    with seeded.session_factory() as s:
-        alert = s.scalar(select(Alert).where(Alert.dedupe_key == "inventory:MOCK-BOTL-20"))
-        assert alert.status == "resolved" and alert.resolved_at is not None
+    _patch_sp_api(c, Restocked(base.seed, base.state.path))
+    assert c.runner.run("sync_inventory").status == "succeeded"
+    return qty, before.daily_velocity
+
+
+def _inventory_alert(c) -> Alert:
+    with c.session_factory() as s:
+        return s.scalar(select(Alert).where(Alert.dedupe_key == f"inventory:{RESTOCK_SKU}"))
+
+
+def _status_after(c) -> str:
+    with c.session_factory() as s:
+        return next(r.status for r in compute_replenishment(s, c.settings) if r.sku == RESTOCK_SKU)
+
+
+def test_inventory_alert_resolves_when_stock_arrives(seeded):
+    st = seeded.settings
+    target = st.inventory_target_cover_days  # the healthy cover the reorder rule aims for
+    assert st.inventory_lead_time_days + st.inventory_safety_days < target \
+        < st.inventory_overstock_days
+    _restock(seeded, target)
+    assert _status_after(seeded) == "healthy"
+    alert = _inventory_alert(seeded)
+    assert alert.status == "resolved" and alert.resolved_at is not None
+
+
+def test_restocking_into_overstock_keeps_an_informational_alert_open(seeded):
+    qty, velocity = _restock(seeded, seeded.settings.inventory_overstock_days + 10)
+    assert _status_after(seeded) == "overstock"
+    alert = _inventory_alert(seeded)                     # the same alert, now about overstock
+    assert alert.status == "open" and alert.resolved_at is None
+    assert (alert.severity, alert.title) == ("info", f"{RESTOCK_SKU}: overstock")
+    assert f"{qty} fulfillable" in alert.message
 
 
 def test_order_status_changes_update_existing_rows(seeded):

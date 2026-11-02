@@ -106,6 +106,22 @@ button, input, select { font: inherit; color: inherit; }
 }
 .banner.live { background: var(--live-bg); color: var(--live-ink); border-color: var(--critical); }
 .banner strong { white-space: nowrap; }
+.banner.stop {
+  background: var(--live-bg); color: var(--live-ink); border: 2px solid var(--critical);
+  flex-wrap: wrap; align-items: center;
+}
+.banner.stop .grow { flex: 1 1 260px; }
+.stop-form { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.stop-form input { width: 240px; max-width: 100%; padding: 3px 8px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); }
+tr.op-unresolved td { background: var(--live-bg); }
+tr.op-unresolved td:first-child { box-shadow: inset 3px 0 0 var(--critical); }
+.resolve-form { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.resolve-form input { width: 220px; max-width: 100%; padding: 3px 8px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); }
+.error-text { color: var(--critical-ink); }
+.count.critical { background: var(--critical); color: #fff; }
+.btn.danger { background: var(--critical); border-color: var(--critical); color: #fff; }
 
 .tabs {
   display: flex; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--border);

@@ -46,5 +46,7 @@ ENV APP_MODE=mock \
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-# One worker: SQLite and the in-process rate limiter assume a single process.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-server-header"]
+# The supervisor runs the web server (uvicorn, one worker: SQLite) and - only when
+# SCHEDULER_ENABLED=true - the interval scheduler as a second, restarted-on-exit process.
+# See backend/app/supervisor.py. Stop with SIGTERM; allow ~35 s for a graceful stop.
+CMD ["python", "-m", "app.supervisor"]

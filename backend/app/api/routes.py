@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import __version__
+from app import __version__, emergency_stop, operations, outbox
 from app.api.deps import get_container, get_session
 from app.audit import record_audit
 from app.auth.deps import require
@@ -23,16 +23,31 @@ from app.container import Container
 from app.db import utcnow
 from app.health_gate import evaluate_safely
 from app.jobs.runner import UnknownJobError
-from app.models import AccountHealthSnapshot, Alert, AuditLog, JobRun, Order, Product
+from app.jobs.scheduler import SCHEDULER_LOCK
+from app.models import (
+    AccountHealthSnapshot,
+    Alert,
+    AuditLog,
+    JobLock,
+    JobRun,
+    Order,
+    PriceOperation,
+    Product,
+)
+from app.safety import check_live_actor
 from app.schemas import (
     AccountHealthOut,
     AlertOut,
     AuditOut,
+    EmergencyStopIn,
+    EmergencyStopOut,
     JobOut,
     JobRunOut,
     OrderOut,
     PriceChangeIn,
     PriceChangeOut,
+    PriceOperationOut,
+    PriceResolveIn,
     PricingRowOut,
     ProductGroupOut,
     ProductOut,
@@ -48,6 +63,46 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require("read"))])
 
 MOCK_NOTICE = ("MOCK MODE: all data is fictional demo data generated locally. "
                "No Amazon account is connected and no real changes are made.")
+AGENT_CENTRAL_NOTICE = ("LIVE MODE (Agent Central, read-only): data comes from the connected "
+                        "Amazon account through Agent Central's read-only API. No change can be "
+                        "made through it.")
+PROVIDER_LABELS = {"mock": "Mock data (fictional)", "sp_api": "Amazon SP-API",
+                   "agent_central": "Agent Central (read-only REST)"}
+
+
+def provider_status(s: Session, settings) -> dict:
+    """Where the data shown comes from, and what that source cannot provide. Never a secret."""
+    name = settings.provider_label
+    out = {"name": name, "label": PROVIDER_LABELS[name], "read_only": False,
+           "unsupported": {}, "key_check": None}
+    if settings.uses_agent_central:
+        from app.integrations.agent_central.reader import UNSUPPORTED_CATEGORIES
+        from app.jobs.live_agent_central import KEY_ALERT
+        # The key is checked at the start of every sync job: a refusal leaves an open alert
+        # (resolved by the next pass); a pass leaves its non-secret summary in the job result.
+        refused = s.scalar(select(Alert).where(Alert.dedupe_key == KEY_ALERT,
+                                               Alert.status.in_(("open", "acknowledged"))))
+        passed = next((r for r in s.scalars(
+            select(JobRun).where(JobRun.mode == settings.data_source,
+                                 JobRun.job_name.in_(("sync_catalog", "sync_orders",
+                                                      "sync_inventory", "sync_pricing")))
+            .order_by(JobRun.started_at.desc(), JobRun.id.desc()).limit(20))
+            if isinstance(r.result, dict) and isinstance(r.result.get("key_check"), dict)), None)
+        if refused:
+            check = {"status": "refused", "message": refused.message, "summary": None,
+                     "checked_at": refused.last_seen_at}
+        elif passed:
+            check = {"status": "passed", "summary": passed.result["key_check"],
+                     "checked_at": passed.finished_at or passed.started_at,
+                     "message": "No Amazon-write or state-side-effect tool is configured for the "
+                                "key (re-checked at the start of every sync)."}
+        else:
+            check = {"status": "not_checked", "summary": None, "checked_at": None,
+                     "message": "The key has not been checked yet: no Agent Central sync has "
+                                "run. Every sync checks it first and refuses a key that allows "
+                                "writes."}
+        out.update(read_only=True, unsupported=dict(UNSUPPORTED_CATEGORIES), key_check=check)
+    return out
 
 
 # --- system --------------------------------------------------------------------------------
@@ -64,9 +119,11 @@ def status(c: Container = Depends(get_container), s: Session = Depends(get_sessi
     return {
         "version": __version__,
         "mode": c.settings.app_mode.value,
-        "notice": MOCK_NOTICE if c.settings.is_mock else
+        "notice": MOCK_NOTICE if c.settings.is_mock else AGENT_CENTRAL_NOTICE
+        if c.settings.uses_agent_central else
         "LIVE MODE: data comes from the connected Amazon account only.",
         "config": c.settings.public_summary(),
+        "provider": provider_status(s, c.settings),
         "counts": {
             "products": s.scalar(select(func.count()).select_from(Product)),
             "orders": s.scalar(select(func.count()).select_from(Order)),
@@ -74,9 +131,58 @@ def status(c: Container = Depends(get_container), s: Session = Depends(get_sessi
         "alerts": reporting.alert_counts(s),
         "last_runs": [JobRunOut.model_validate(r) for r in last_runs],
         # Per-category freshness from the latest SUCCESSFUL sync (see services/freshness.py)
-        "freshness": [f.to_dict() for f in data_freshness(s, c.runner.registry)],
+        "freshness": [f.to_dict() for f in data_freshness(
+            s, c.runner.registry, unsupported=provider_status(s, c.settings)["unsupported"])],
+        "scheduler": scheduler_status(s, c.settings),
+        "emergency_stop": emergency_stop.read_state(c.session_factory).to_dict(),
+        "operations": {
+            "unresolved": s.scalar(select(func.count()).select_from(PriceOperation).where(
+                PriceOperation.mode == c.settings.data_source,
+                PriceOperation.state.in_(operations.UNRESOLVED))),
+            "in_progress": s.scalar(select(func.count()).select_from(PriceOperation).where(
+                PriceOperation.mode == c.settings.data_source,
+                PriceOperation.state.in_(operations.IN_FLIGHT)))},
         "server_time": utcnow(),
     }
+
+
+# --- emergency stop ------------------------------------------------------------------------
+
+
+@router.get("/emergency-stop", response_model=EmergencyStopOut)
+def get_emergency_stop(c: Container = Depends(get_container)):
+    """Current state; an unreadable state is reported as active (it blocks mutations)."""
+    return emergency_stop.read_state(c.session_factory).to_dict()
+
+
+@router.post("/emergency-stop", response_model=EmergencyStopOut)
+def set_emergency_stop(body: EmergencyStopIn, c: Container = Depends(get_container),
+                       user: AuthContext = Depends(require("read"))):
+    """Switch the stop on ('emergency_stop:activate': operator, admin) or off
+    ('emergency_stop:deactivate': admin; live mode also needs a two-factor-verified session).
+    Takes effect at once for every process; audited. Requests already sent are not recalled."""
+    permission = "emergency_stop:activate" if body.active else "emergency_stop:deactivate"
+    if not has_permission(user.role, permission):
+        raise HTTPException(403, f"Role '{user.role}' is not allowed to do '{permission}'")
+    if not body.active:
+        check_live_actor(c.settings, "emergency_stop", role=user.role,
+                         mfa_verified=user.mfa_verified)
+    state, _outcome, _audit_id = emergency_stop.set_stop(
+        c.session_factory, c.settings, active=body.active, reason=body.reason,
+        actor=user.username, via="api")
+    outbox.deliver_pending(c.session_factory, c.notifier)
+    return state.to_dict()
+
+
+def scheduler_status(s: Session, settings) -> dict:
+    """Whether a scheduler process currently holds the singleton lock (it renews it every
+    TTL/3 while alive). The owner token is never returned."""
+    lock = s.get(JobLock, SCHEDULER_LOCK)
+    now = utcnow()
+    return {"enabled": settings.scheduler_enabled,
+            "active": lock is not None and lock.expires_at > now,
+            "acquired_at": lock.acquired_at if lock else None,
+            "lock_expires_at": lock.expires_at if lock else None}
 
 
 @router.get("/overview")
@@ -166,8 +272,47 @@ def price_change(sku: str, body: PriceChangeIn, c: Container = Depends(get_conta
     outcome = pricing_svc.change_price(
         c.session_factory, c.settings, c.clients.sp_api, sku=sku, new_price=body.new_price,
         reason=body.reason, actor=user.username, dry_run=body.dry_run,
-        actor_role=user.role, actor_mfa_verified=user.mfa_verified)
+        actor_role=user.role, actor_mfa_verified=user.mfa_verified, notifier=c.notifier)
     return PriceChangeOut(**outcome.__dict__)
+
+
+@router.get("/price-operations", response_model=list[PriceOperationOut])
+def price_operations(s: Session = Depends(get_session), c: Container = Depends(get_container),
+                     unresolved: bool = False, limit: int = Query(100, ge=1, le=500)):
+    """Read-only view of real price changes (any signed-in role). Unresolved ones first."""
+    q = select(PriceOperation).where(PriceOperation.mode == c.settings.data_source)
+    if unresolved:
+        q = q.where(PriceOperation.state.in_(operations.UNRESOLVED))
+    rows = s.scalars(q.order_by(PriceOperation.id.desc()).limit(limit)).all()
+    out = [operation_out(op) for op in rows]
+    return sorted(out, key=lambda o: not o.unresolved)   # stable: newest first within each
+
+
+def operation_out(op: PriceOperation) -> PriceOperationOut:
+    detail = op.detail or {}
+    return PriceOperationOut(
+        operation_id=op.operation_id, sku=op.sku, state=op.state,
+        unresolved=op.state in operations.UNRESOLVED, previous_price=op.expected_before,
+        requested_price=op.target, observed_price=detail.get("observed_price"),
+        category=detail.get("category"), created_at=op.created_at,
+        submit_started_at=op.submit_started_at, response_at=op.response_at,
+        verified_at=op.verified_at, finalized_at=op.finalized_at,
+        next_step=operations.NEXT_STEPS.get(op.state, "Unknown state: check the audit log."))
+
+
+@router.post("/pricing/{sku}/resolve")
+def resolve_price_change(sku: str, body: PriceResolveIn, c: Container = Depends(get_container),
+                         user: AuthContext = Depends(require("pricing:resolve"))):
+    """Record the CHECKED real outcome (Seller Central) of the SKU's uncertain or mismatched
+    price change. Admin only; live mode also needs a two-factor-verified session. Audited;
+    nothing is sent."""
+    check_live_actor(c.settings, "pricing", role=user.role, mfa_verified=user.mfa_verified)
+    try:
+        return pricing_svc.resolve_price_change(c.session_factory, c.settings, sku=sku,
+                                                applied=body.applied, reason=body.reason,
+                                                actor=user.username)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 # --- account health ------------------------------------------------------------------------

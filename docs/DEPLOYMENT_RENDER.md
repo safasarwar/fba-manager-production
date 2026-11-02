@@ -16,7 +16,7 @@
 | Restarts | Render "might restart a Free web service at any time". |
 | Shell / backups | No shell and no disk on the free plan. There's nothing to back up: all data is fictional and regenerated. |
 | Limits | 750 free instance hours a month (enough for one service). If you exceed the bandwidth or build minutes without a card on file, services are suspended rather than charged. With a card on file, Render bills overages. |
-| Background jobs | None run on their own. The web app has no scheduler, and admins can trigger mock jobs with **Run now**. |
+| Background jobs | None run on their own: `SCHEDULER_ENABLED` is `false` in `render.yaml`, because the free plan sleeps when idle. Admins can trigger mock jobs with **Run now**. |
 
 ## 2. Safety settings (all in `render.yaml`)
 
@@ -67,3 +67,48 @@
 * The URL is public and protected only by the login. The data is fictional.
 * GitHub and Render hold the source code: application code, tests, docs and deployment files. No databases, backups, logs, `.env` files or credentials are in the repository.
 * Render stores the `BOOTSTRAP_*` values as environment variables. Render also passes environment variables to the Docker build as build arguments, but the `Dockerfile` declares none, so they aren't baked into the image.
+
+## 6. Switching the shared service to live, read-only Agent Central data
+
+**Status:** prepared, not done. The service described above is mock-locked and **can never show real data**, whatever its environment variables say.
+
+**What's verified (locally only):**
+* the live image recipe `Dockerfile.live` (a test pins how it differs from the demo `Dockerfile`);
+* the live pipeline end to end against a local, spec-shaped fake of Agent Central.
+
+**What isn't verified:**
+* a real key;
+* a Render build of `Dockerfile.live`;
+* Render's persistent disk.
+
+**Steps, in order (manual; nothing here has been done):**
+1. **Finish the local read-only check first.** Run T-02 in [vendor/agent-central/READ_ONLY_TRIAL_TEST_PLAN.md](vendor/agent-central/READ_ONLY_TRIAL_TEST_PLAN.md), the account check with the client's key, and confirm a pass.
+2. **Publish the code to a separate repository (Option B, chosen 2026-11-02).**
+   * `safasarwar/fba-manager-demo`, the mock-only snapshot the service builds today, stays unchanged.
+   * With the owner's approval: commit the current work in this repository (all history is kept), add the new **private** GitHub repository as `origin`, and push `main`.
+   * Then repoint the **existing** service, so its URL stays the one the client already has: **Settings → Build → Source → Edit**, choose the new repository and branch `main`, and keep the Docker runtime. Render redeploys from the new source automatically.
+   * **The service was created from a Blueprint** (the demo repository's `render.yaml`). A later *sync* of that old Blueprint would reapply its mock settings (`./Dockerfile`, `MOCK_LOCK`), returning the service to mock data. That direction is safe, but don't sync it. Render doesn't document how a source change interacts with Blueprint management.
+3. **Choose a paid instance with a persistent disk** (a recurring cost the client must approve). Free instances sleep, so scheduled syncs stop, and their disk is wiped on every restart, so users, sync history and alerts are lost.
+   * Mount the disk at **`/data`**.
+   * Keep **one** instance (SQLite).
+4. **Point the service at the live image:** **Settings → Dockerfile path `./Dockerfile.live`**.
+5. **Environment** (the **Environment** tab):
+   * **Remove** `MOCK_LOCK`.
+   * **Set** `APP_MODE=live`, `AMAZON_PROVIDER=agent_central`, `ENVIRONMENT=production`, `PORT=8080`, `ALLOWED_HOSTS` / `CORS_ORIGINS` (as now), `SCHEDULER_ENABLED=true`, `SCHEDULER_ALLOW_LIVE=true`.
+   * **Secrets:** `AGENT_CENTRAL_API_KEY`, entered in Render only. Use a key used by no other deployment: the rate limit is per key, and each deployment tracks its own usage. Keep the `BOOTSTRAP_*` values.
+   * **Never set** `LIVE_MUTATIONS_*`, `SP_API_*` or `ADS_API_*`.
+6. **Deploy, then check the service:**
+   * the header shows **LIVE · AGENT CENTRAL (READ-ONLY)**;
+   * after the first scheduled sync (up to an hour), or an admin's **Run now** on `sync_catalog`, the key check shows **passed**, and Products shows the real SKUs;
+   * freshness shows "Amazon data dated …" for listings and inventory, and "Amazon source date unknown" for live prices.
+7. **Emergency stop:** switch it on once, in the live database, as defence in depth: `fba emergency-stop on --reason "..."` from the Render **Shell** (the `fba` helper wraps `python -m app.cli`). It blocks writes only; reads continue.
+8. **Client access:** give the client the **viewer** account.
+
+**What the client will not see, because Agent Central doesn't provide it:**
+* account health (the dashboard says "not available", and the health gate keeps every write blocked);
+* PPC;
+* brand, size variations and listing issues;
+* fees in the product table;
+* any write.
+
+**Claude's analysis isn't part of this app:** there is no in-app Claude integration. The design keeps Claude outside, using its own read-only Agent Central connector.

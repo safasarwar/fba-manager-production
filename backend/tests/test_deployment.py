@@ -2,8 +2,11 @@
 schema migrations, backups/restores and persistence across restarts."""
 
 import logging
+import re
 import socket
 import sqlite3
+import traceback
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -42,6 +45,21 @@ FAKE = dict(sp_api_lwa_client_id="id", sp_api_lwa_client_secret="secret",
 def test_env_mock_lock_refuses_live_settings_and_credentials(tmp_path, bad):
     with pytest.raises(ValidationError, match="mock-locked"):
         make_settings(tmp_path, mock_lock=True, **bad)
+
+
+def test_a_refused_configuration_never_echoes_its_secret_values(tmp_path, monkeypatch):
+    """The startup error is printed to the platform logs (by the supervisor or uvicorn), from
+    settings read from the environment - exactly how the deployment receives its secrets."""
+    secrets = {"SP_API_LWA_CLIENT_ID": "cid-7f3a9e", "SP_API_LWA_CLIENT_SECRET": "csec-51b8d2",
+               "SP_API_REFRESH_TOKEN": "Atzr|token-c04e6b", "ADS_API_REFRESH_TOKEN": "ads-9d27aa"}
+    for k, v in {**secrets, "MOCK_LOCK": "true", "DATA_DIR": str(tmp_path / "data"),
+                 "LOG_DIR": str(tmp_path / "logs")}.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(ValidationError, match="mock-locked") as exc:
+        config_module.Settings(_env_file=None)
+    shown = "".join(traceback.format_exception(exc.value)) + repr(exc.value)  # what gets logged
+    for value in secrets.values():
+        assert value not in shown
 
 
 def test_lock_file_in_image_cannot_be_undone_by_env(tmp_path, monkeypatch):
@@ -236,6 +254,8 @@ def test_pre_versioning_database_is_treated_as_baseline(tmp_path):
     with c.session_factory() as db:
         db.delete(db.get(AppMeta, "schema_version"))
         db.commit()
+    with c.engine.begin() as conn:   # a real release-0.1 file has none of the v2+ schema
+        conn.execute(text("alter table job_runs drop column lock_owner"))
     c.engine.dispose()
     c2 = build_container(s)   # stamped as baseline v1, then migrated (with a backup) to latest
     assert _meta(c2, "schema_version") == str(db_module.LATEST_SCHEMA_VERSION)
@@ -321,3 +341,30 @@ def test_users_and_data_survive_restarts_without_reseeding(tmp_path):
     assert TEST_PASSWORD.encode() not in b"".join(
         str(r).encode() for r in raw.execute("select * from users"))
     raw.close()
+
+
+# --- live, read-only image (Dockerfile.live) ----------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _steps(text: str) -> list[str]:
+    """Dockerfile instructions without comments, blank lines or continuation breaks."""
+    joined = re.sub(r"\\\r?\n\s*", " ", text)
+    return [line.strip() for line in joined.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_live_image_differs_from_the_demo_image_only_in_the_mock_lock_and_mode():
+    demo = _steps((REPO / "Dockerfile").read_text(encoding="utf-8"))
+    live = _steps((REPO / "Dockerfile.live").read_text(encoding="utf-8"))
+    # the live image never writes the lock file, and never arms writes
+    assert not any("MOCK_LOCK" in s for s in live)
+    assert not any("LIVE_MUTATION" in s for s in live)
+    env = next(s for s in live if s.startswith("ENV APP_MODE"))
+    assert "APP_MODE=live" in env and "AMAZON_PROVIDER=agent_central" in env
+    # every other step (build, dependencies, user, entrypoint, command) is the same
+    strip = lambda steps: [s for s in steps if "MOCK_LOCK" not in s and not s.startswith(
+        "ENV APP_MODE") and not s.startswith("RUN echo") and not s.startswith("RUN sed")]
+    assert strip(demo) == strip(live)
+    assert any(s.startswith("RUN echo") and "MOCK_LOCK" in s for s in demo)  # demo stays locked

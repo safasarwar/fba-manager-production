@@ -326,7 +326,7 @@ def test_direct_integration_calls_cannot_bypass_the_gate(seeded):
         no_db.sp_api().update_price(SKU, 41.49)
     assert mock_price(seeded) == 39.99
     record_health(seeded)
-    assert seeded.clients.sp_api().update_price(SKU, 41.49).confirmed  # healthy: allowed
+    assert seeded.clients.sp_api().update_price(SKU, 41.49).kind == "confirmed"  # allowed
 
 
 def test_the_integrations_own_check_is_audited_when_it_refuses(seeded, monkeypatch):

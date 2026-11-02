@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import signal
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -37,6 +38,19 @@ from app.models import JobRun
 log = logging.getLogger("fba.scheduler")
 
 SCHEDULER_LOCK = "scheduler:singleton"  # job names never contain ':'
+
+
+def provider_unavailable_jobs(settings: Settings) -> frozenset[str]:
+    """Jobs whose data the configured provider does not offer at all (with Agent Central:
+    account health and PPC). They are not scheduled - running them would only fail on every
+    pass. A manual run still fails explicitly, and the dashboard shows their data as "not
+    available" (services/freshness.py); nothing is estimated in their place."""
+    if not settings.uses_agent_central:
+        return frozenset()
+    from app.integrations.agent_central.reader import UNSUPPORTED_CATEGORIES
+    from app.services.freshness import CATEGORIES
+    return frozenset(job for category, _label, job in CATEGORIES
+                     if category in UNSUPPORTED_CATEGORIES)
 
 
 def is_due(session, job: JobDefinition, now: datetime) -> bool:
@@ -100,7 +114,9 @@ def run_due(runner: JobRunner, now: datetime | None = None, *,
         return []
     runner.recover_abandoned()  # close runs left `running` by a killed process first
     with runner.sf() as s:
-        due = [j for j in runner.registry.values() if is_due(s, j, now)]
+        skip = provider_unavailable_jobs(runner.settings)
+        due = [j for j in runner.registry.values()
+               if j.name not in skip and is_due(s, j, now)]
     results = []
     for j in due:
         if stop.is_set():
@@ -131,11 +147,23 @@ def run_forever(runner: JobRunner, ownership: SchedulerOwnership, tick_seconds: 
                     log.info("scheduled %s -> %s", r.job_name, r.status)
             except Exception:  # noqa: BLE001 - keep the loop alive, failure is logged
                 log.exception("Scheduler pass failed")
-            stop.wait(tick_seconds)  # returns at once when a stop is requested
+            _wait_for_tick(stop, tick_seconds)
         log.info("Scheduler stopped")
         return "stopped"
     finally:
         ownership.release()
+
+
+WAIT_SLICE_SECONDS = 1.0
+
+
+def _wait_for_tick(stop: threading.Event, tick_seconds: float) -> None:
+    """Wait up to `tick_seconds`, returning at once when a stop is requested. Waits in short
+    slices: on Windows a signal cannot interrupt Event.wait, so the stop handler would otherwise
+    only run when a whole tick had passed (POSIX interrupts the wait either way)."""
+    deadline = time.monotonic() + tick_seconds
+    while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
+        stop.wait(min(remaining, WAIT_SLICE_SECONDS))
 
 
 def install_stop_handlers(stop: threading.Event) -> dict:

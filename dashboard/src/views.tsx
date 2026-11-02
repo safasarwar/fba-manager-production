@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   api, ApiError, type PricingRow, type PriceChangeResult, type Status, type DataFreshness, type InventoryRow,
+  type PriceOperation,
 } from "./api";
 import {
   Badge, DailyRevenueChart, Kpi, Loadable, money, num, pct, useApi, when, FreshnessBadge,
@@ -347,6 +348,90 @@ export function AlertsView({ onChange, can }: { onChange: () => void; can: Can }
             </div>))}</div>
         );
       }}</Loadable>
+    </div>
+  );
+}
+
+// --- Operations (read-only view of real price changes) -----------------------------------
+
+/** Unresolved (uncertain / mismatched) operations first and highlighted. The only action is the
+ * admin-only resolution form: it RECORDS what Seller Central shows - nothing is sent. */
+export function OperationsView({ onChange, can }: { onChange: () => void; can: Can }) {
+  const ops = useApi(api.priceOperations);
+  const alerts = useApi(api.alerts);
+  const [onlyOpen, setOnlyOpen] = useState(false);
+  const reload = () => { ops.reload(); alerts.reload(); onChange(); };
+  const keyAlerts = (alerts.data ?? []).filter((a) =>
+    a.category === "safety" || /^pricing:(uncertain|mismatch|verification_unavailable)/.test(a.dedupe_key ?? ""));
+  return (
+    <>
+      {keyAlerts.length > 0 && (
+        <div className="card">
+          <div className="card-head"><h2>Unresolved alerts</h2></div>
+          {keyAlerts.map((a) => (
+            <div key={a.id} className="alert-row">
+              <Badge status={a.severity} />
+              <div className="body"><div className="title">{a.title}</div>
+                <div className="muted">{a.message}</div></div>
+            </div>))}
+        </div>
+      )}
+      <div className="card">
+        <div className="card-head"><h2>Price operations</h2><span className="spacer" />
+          <label className="small muted"><input type="checkbox" checked={onlyOpen}
+            onChange={(e) => setOnlyOpen(e.target.checked)} /> unresolved only</label></div>
+        <Loadable state={ops}>{(rows) => {
+          const shown = rows.filter((o) => !onlyOpen || o.unresolved);
+          return shown.length === 0 ? <div className="empty">No price operations.</div> : (
+            <div className="table-wrap"><table>
+              <thead><tr><th>Operation · SKU</th><th>State</th><th className="num">Previous</th>
+                <th className="num">Requested</th><th className="num">Read back</th><th>Times (UTC)</th>
+                <th>Next step</th></tr></thead>
+              <tbody>{shown.map((o) => (
+                <tr key={o.operation_id} className={o.unresolved ? "op-unresolved" : undefined}>
+                  <td><strong>{o.sku}</strong><div className="muted small mono">{o.operation_id}</div></td>
+                  <td><Badge status={o.state} />{o.category && <div className="small muted">{o.category.replace(/_/g, " ")}</div>}</td>
+                  <td className="num">{money(o.previous_price)}</td>
+                  <td className="num">{money(o.requested_price)}</td>
+                  <td className="num">{o.observed_price == null ? "–" : money(o.observed_price)}</td>
+                  <td className="small">
+                    <div>created {when(o.created_at)}</div>
+                    {o.submit_started_at && <div>submitted {when(o.submit_started_at)}</div>}
+                    {o.verified_at && <div>verified {when(o.verified_at)}</div>}
+                  </td>
+                  <td className="small">{o.next_step}
+                    {o.unresolved && can("pricing:resolve") && <ResolveForm op={o} onDone={reload} />}</td>
+                </tr>))}</tbody>
+            </table></div>
+          );
+        }}</Loadable>
+      </div>
+    </>
+  );
+}
+
+function ResolveForm({ op, onDone }: { op: PriceOperation; onDone: () => void }) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const record = async (applied: boolean) => {
+    const what = applied ? `the requested price ${money(op.requested_price)} IS live`
+      : `the requested price is NOT live`;
+    if (!window.confirm(`Record for ${op.sku} that ${what} in Seller Central? Nothing is sent.`)) return;
+    setBusy(true); setError(null);
+    try { await api.resolveOperation(op.sku, applied, reason); onDone(); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const ok = reason.trim().length >= 3 && !busy;
+  return (
+    <div className="resolve-form">
+      <input type="text" placeholder="What Seller Central shows (required)" value={reason}
+        maxLength={500} aria-label={`Resolution reason for ${op.sku}`}
+        onChange={(e) => setReason(e.target.value)} />
+      <button className="btn sm" disabled={!ok} onClick={() => record(true)}>Record: applied</button>
+      <button className="btn sm" disabled={!ok} onClick={() => record(false)}>Record: not applied</button>
+      {error && <div className="small error-text">{error}</div>}
     </div>
   );
 }

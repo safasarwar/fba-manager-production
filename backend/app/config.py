@@ -32,7 +32,7 @@ MOCK_LOCK_FILE = BACKEND_DIR / "MOCK_LOCK"
 AMAZON_CREDENTIAL_FIELDS = (
     "sp_api_lwa_client_id", "sp_api_lwa_client_secret", "sp_api_refresh_token",
     "sp_api_seller_id", "ads_api_client_id", "ads_api_client_secret", "ads_api_refresh_token",
-    "ads_api_profile_id")
+    "ads_api_profile_id", "agent_central_api_key")
 
 SP_API_REGIONS = {"na": "https://sellingpartnerapi-na.amazon.com",
                   "eu": "https://sellingpartnerapi-eu.amazon.com",
@@ -43,6 +43,13 @@ SP_API_HOST_RE = re.compile(r"^https://(sandbox\.)?sellingpartnerapi-(na|eu|fe)\
 class AppMode(str, Enum):
     MOCK = "mock"
     LIVE = "live"
+
+
+class AmazonProvider(str, Enum):
+    """Which service live mode reads Amazon data through (ignored in mock mode)."""
+
+    SP_API = "sp_api"                  # Amazon's Selling Partner API directly
+    AGENT_CENTRAL = "agent_central"    # Agent Central's read-only REST API (no writes at all)
 
 
 class Environment(str, Enum):
@@ -57,6 +64,9 @@ class Settings(BaseSettings):
         env_file=BACKEND_DIR / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A refused configuration must not echo its values (e.g. an Amazon token) into the
+        # startup error and the platform logs: keep the message, drop the input.
+        hide_input_in_errors=True,
     )
 
     # --- Mode -------------------------------------------------------------------------------
@@ -67,6 +77,9 @@ class Settings(BaseSettings):
     data_dir: Path = BACKEND_DIR / "data"
     log_dir: Path = BACKEND_DIR / "logs"
     log_level: str = "INFO"
+    # File name inside log_dir. Each process that rotates its own file needs its own name: the
+    # supervisor gives the scheduler fba-scheduler.log (RotatingFileHandler is per process).
+    log_file: str = Field(default="fba.log", pattern=r"^[A-Za-z0-9._-]+\.log$")
 
     # --- API --------------------------------------------------------------------------------
     environment: Environment = Environment.DEVELOPMENT
@@ -112,6 +125,12 @@ class Settings(BaseSettings):
     # Sum of the absolute % moves of one SKU's applied price changes in any rolling 24 h,
     # including the requested one (stops a ladder of small steps and oscillation).
     price_max_daily_change_pct: float = Field(default=20.0, gt=0, le=100)
+    # A price change whose outcome is uncertain (it may have been sent) and that is still not
+    # verified after this many minutes escalates to a critical alert (services/pricing.py).
+    price_unconfirmed_alert_minutes: int = Field(default=30, ge=1, le=1440)
+    # Live mode ALWAYS requires a write provider with idempotency-key support; this also
+    # requires it in mock mode (e.g. to rehearse a live configuration).
+    require_provider_idempotency: bool = False
     inventory_lead_time_days: int = Field(default=30, ge=1)
     inventory_safety_days: int = Field(default=14, ge=0)
     inventory_target_cover_days: int = Field(default=60, ge=1)
@@ -123,6 +142,10 @@ class Settings(BaseSettings):
     # A running job (and the active scheduler) renews its lock every TTL/3, so this only bounds
     # how long a crashed process blocks the next run before recovery: 3 minutes.
     job_lock_ttl_seconds: int = Field(default=180, ge=5)
+    # Supervised deployment (python -m app.supervisor): also run the interval scheduler next to
+    # the web server. Off by default; a live-mode scheduler additionally needs the second flag.
+    scheduler_enabled: bool = False
+    scheduler_allow_live: bool = False
 
     # --- Notifications ----------------------------------------------------------------------
     notify_webhook_url: SecretStr | None = None
@@ -152,6 +175,23 @@ class Settings(BaseSettings):
     ads_api_profile_id: str | None = None
     ads_api_region: str = "na"
 
+    # --- Agent Central read-only REST API (live mode, AMAZON_PROVIDER=agent_central) ---------
+    # The base URL is fixed (the OpenAPI document's only server), so the key cannot be sent
+    # anywhere else. The key comes from a platform secret only and is never shown or logged.
+    amazon_provider: AmazonProvider = AmazonProvider.SP_API
+    agent_central_api_key: SecretStr | None = None
+    agent_central_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    agent_central_max_retries: int = Field(default=3, ge=0, le=6)   # bounded retries per request
+    agent_central_max_wait_seconds: float = Field(default=120.0, ge=0, le=600)
+    # OUR CHOICE, not vendor-documented: after `quota_exceeded` (no documented reset time) every
+    # process stops sending for this long.
+    agent_central_quota_block_seconds: float = Field(default=900.0, ge=60, le=3600)
+    # ASSUMPTION, not vendor-documented: the /v1/orders `sales_channel` value of orders sold on
+    # amazon.com. Orders with any other value are NOT stored, and are counted per channel in the
+    # sync result and in an alert - never dropped silently.
+    agent_central_amazon_sales_channel: str = Field(default="Amazon.com", min_length=1,
+                                                    max_length=64)
+
     @model_validator(mode="after")
     def _validate(self) -> "Settings":
         unknown = self.live_mutation_scope_set - MUTATION_SCOPES
@@ -174,7 +214,10 @@ class Settings(BaseSettings):
                 raise ValueError("This build is mock-locked: live-mutation settings are not allowed")
             if any(getattr(self, f) for f in AMAZON_CREDENTIAL_FIELDS):
                 raise ValueError("This build is mock-locked: Amazon credentials must not be "
-                                 "configured (SP_API_* / ADS_API_* settings are set)")
+                                 "configured (SP_API_* / ADS_API_* / AGENT_CENTRAL_* settings "
+                                 "are set)")
+            if self.amazon_provider is not AmazonProvider.SP_API:
+                raise ValueError("This build is mock-locked: AMAZON_PROVIDER must not be set")
         for role in ("admin", "viewer"):
             user = getattr(self, f"bootstrap_{role}_username")
             pw = getattr(self, f"bootstrap_{role}_password")
@@ -207,6 +250,15 @@ class Settings(BaseSettings):
             return self.database_url
         db_file = (self.data_dir / f"fba_{self.app_mode.value}.db").resolve()
         return f"sqlite:///{db_file.as_posix()}"
+
+    @property
+    def uses_agent_central(self) -> bool:
+        return self.app_mode is AppMode.LIVE and self.amazon_provider is AmazonProvider.AGENT_CENTRAL
+
+    @property
+    def provider_label(self) -> str:
+        """Where the data shown comes from: "mock", "sp_api" or "agent_central"."""
+        return "mock" if self.is_mock else self.amazon_provider.value
 
     @property
     def live_mutation_scope_set(self) -> set[str]:
@@ -258,6 +310,10 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
+    def provider_idempotency_required(self) -> bool:
+        return self.require_provider_idempotency or not self.is_mock
+
+    @property
     def mock_state_path(self) -> Path:
         return self.data_dir / "mock_marketplace_state.json"
 
@@ -272,6 +328,8 @@ class Settings(BaseSettings):
             "live_mutation_scopes": sorted(self.live_mutation_scope_set),
             "price_max_change_pct": self.price_max_change_pct,
             "price_max_daily_change_pct": self.price_max_daily_change_pct,
+            "price_unconfirmed_alert_minutes": self.price_unconfirmed_alert_minutes,
+            "provider_idempotency_required": self.provider_idempotency_required,
             "sp_api_configured": all(
                 [self.sp_api_lwa_client_id, self.sp_api_lwa_client_secret, self.sp_api_refresh_token]
             ),
@@ -279,8 +337,15 @@ class Settings(BaseSettings):
                 [self.ads_api_client_id, self.ads_api_client_secret, self.ads_api_refresh_token,
                  self.ads_api_profile_id]
             ),
+            "amazon_provider": self.provider_label,
+            # Agent Central is a read-only provider: it never offers a write path (no price or
+            # advertising change can be sent through it).
+            "provider_read_only": self.uses_agent_central,
+            "agent_central_configured": self.agent_central_api_key is not None,
             "marketplace_id": self.sp_api_marketplace_id,
             "notifications_webhook_configured": self.notify_webhook_url is not None,
+            "scheduler_enabled": self.scheduler_enabled,
+            "scheduler_allow_live": self.scheduler_allow_live,
         }
 
 

@@ -37,7 +37,7 @@ from app.models import (
 )
 from app.services import pricing
 from app.services.pricing import PriceChangeConflict, change_price
-from tests.conftest import TEST_PASSWORD, make_settings
+from tests.conftest import TEST_PASSWORD, ReadsBack, make_settings
 from tests.test_live_sp_api_sync import (
     FAKE_CREDS,
     FakeAmazon,
@@ -351,7 +351,7 @@ def test_truncated_listing_snapshot_changes_nothing(live):
 SKU = "MOCK-YOGA-M"
 
 
-class SlowApi:
+class SlowApi(ReadsBack):
     is_mock = True
 
     def __init__(self, seconds=0.0, during=None):
@@ -362,6 +362,7 @@ class SlowApi:
         if self.during:
             self.during()
         time.sleep(self.seconds)
+        self.land(sku, price)
         return MutationResult(True, "REQ", "ok", is_mock=True)
 
 
@@ -550,7 +551,7 @@ def test_two_processes_upgrading_the_same_old_database_at_once(tmp_path):
     assert errors == []
     with engines[0].connect() as conn:
         assert conn.execute(text(
-            "select value from app_meta where key = 'schema_version'")).scalar() == "3"
+            "select value from app_meta where key = 'schema_version'")).scalar() == "4"
         assert conn.execute(text("select value from app_meta where key = 'keep'")).scalar() == "me"
         assert conn.execute(text("pragma integrity_check")).scalar() == "ok"
     for e in engines:

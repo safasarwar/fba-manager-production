@@ -10,13 +10,39 @@ export interface JobRun {
 export interface AlertCounts {
   active: number; unacknowledged: number; active_by_severity: Record<string, number>;
 }
-/** Freshness of one data category, from its latest SUCCESSFUL sync (backend services/freshness.py). */
+/** Freshness of one data category, from its latest SUCCESSFUL sync (backend services/freshness.py).
+ * The sync time is OURS. source_* is the provider's documented source date of the data (day
+ * precision), reported separately; null source_status = the provider reports none. */
 export interface DataFreshness {
   category: string; label: string; job_name: string;
-  status: "fresh" | "stale" | "failed" | "partial" | "never_run" | "unknown";
+  status: "fresh" | "stale" | "failed" | "partial" | "never_run" | "unknown" | "unsupported";
   message: string; interval_minutes: number | null; stale_after_minutes: number | null;
   last_success_at: string | null; last_attempt_at: string | null;
   last_attempt_status: string | null; age_minutes: number | null;
+  source_status: "dated" | "stale" | "unknown" | null;
+  source_as_of: string | null; source_note: string | null;
+}
+/** Where the data comes from (backend api/routes.py provider_status). Never contains a secret. */
+export interface ProviderStatus {
+  name: "mock" | "sp_api" | "agent_central"; label: string; read_only: boolean;
+  /** data category -> why this provider does not offer it */
+  unsupported: Record<string, string>;
+  /** Agent Central key check, run at the start of every sync job (backend reader.check_account). */
+  key_check: {
+    status: "passed" | "refused" | "not_checked"; message: string; checked_at: string | null;
+    /** non-secret facts from /v1/account (never the key or its prefix) */
+    summary: {
+      key_scope?: string; status?: string; enabled_domains?: string[]; permissions?: string[];
+      amazon_writes_enabled?: boolean; write_tools?: number; state_side_effect_tools?: number;
+      reporting_time_zone?: string | null;
+    } | null;
+  } | null;
+}
+/** Application-wide emergency stop. `active` is also true when the state could not be read
+ * (readable = false): the backend then refuses every marketplace change. */
+export interface EmergencyStop {
+  active: boolean; readable: boolean; reason: string | null; changed_by: string | null;
+  changed_at: string | null; version: number | null; error: string | null;
 }
 export interface Status {
   version: string; mode: "mock" | "live"; notice: string;
@@ -24,6 +50,24 @@ export interface Status {
   counts: { products: number; orders: number };
   alerts: AlertCounts;
   last_runs: JobRun[]; freshness: DataFreshness[]; server_time: string;
+  emergency_stop: EmergencyStop;
+  operations: { unresolved: number; in_progress: number };
+  provider: ProviderStatus;
+}
+/** One real price change (backend app/operations.py). Read-only. */
+export interface PriceOperation {
+  operation_id: string; sku: string; state: string;
+  /** uncertain / unconfirmed / mismatch: the SKU refuses changes until resolved */
+  unresolved: boolean;
+  previous_price: number | null; requested_price: number;
+  /** price seen by a verified read-back (verified / mismatch), if any */
+  observed_price: number | null;
+  category: string | null; created_at: string; submit_started_at: string | null;
+  response_at: string | null; verified_at: string | null; finalized_at: string | null;
+  next_step: string;
+}
+export interface ResolveResult {
+  sku: string; operation_id: string; resolved_as: "applied" | "not_applied"; audit_id: number;
 }
 /** revenue is null for live data: Amazon order totals are not confirmed as revenue. */
 export interface DailySales { date: string; orders: number; units: number; revenue: number | null }
@@ -76,7 +120,7 @@ export interface AccountHealth {
   } | null;
 }
 export interface Alert {
-  id: number; category: string; severity: "info" | "warning" | "critical"; title: string;
+  id: number; dedupe_key?: string; category: string; severity: "info" | "warning" | "critical"; title: string;
   message: string; status: string; last_seen_at: string; entity_id: string | null;
 }
 export interface Job {
@@ -138,6 +182,14 @@ export const api = {
   runs: () => request<JobRun[]>("/jobs/runs?limit=50"),
   runJob: (name: string) => request<JobRun>(`/jobs/${name}/run`, { method: "POST" }),
   audit: () => request<AuditEntry[]>("/audit?limit=100"),
+  priceOperations: () => request<PriceOperation[]>("/price-operations?limit=200"),
+  /** Records the CHECKED real outcome; nothing is sent to the marketplace. Admin only. */
+  resolveOperation: (sku: string, applied: boolean, reason: string) =>
+    request<ResolveResult>(`/pricing/${encodeURIComponent(sku)}/resolve`, {
+      method: "POST", body: JSON.stringify({ applied, reason }),
+    }),
+  setEmergencyStop: (active: boolean, reason: string) =>
+    request<EmergencyStop>("/emergency-stop", { method: "POST", body: JSON.stringify({ active, reason }) }),
   changePrice: (sku: string, new_price: number, reason: string, dry_run: boolean) =>
     request<PriceChangeResult>(`/pricing/${encodeURIComponent(sku)}/price-change`, {
       method: "POST", body: JSON.stringify({ new_price, reason, dry_run }),

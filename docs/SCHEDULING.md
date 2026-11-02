@@ -3,6 +3,10 @@
 > Nothing here is installed automatically. Register the task only after you've decided to. It
 > runs in **mock mode** and never contacts Amazon.
 
+## In the deployed container
+
+The Docker image runs `python -m app.supervisor`. With `SCHEDULER_ENABLED=true` it starts this same scheduler loop next to the web server and restarts it if it exits; see [DEPLOYMENT.md](DEPLOYMENT.md). It's off by default, and a live-mode scheduler also needs `SCHEDULER_ALLOW_LIVE=true`. Don't register this Windows task for a database that a deployment already schedules: only one scheduler runs at a time anyway, but two setups make it unclear which one is active.
+
 ## How scheduling works
 
 Each job has an interval in `backend/app/jobs/definitions.py`. For example, `sync_orders` runs every 30 minutes and `sync_catalog` every 6 hours. One **scheduler pass** (`python -m app.cli run-due`) runs every job whose interval has passed since its last `succeeded`, `failed` or `suspect` run, then exits.
@@ -65,6 +69,8 @@ Each job has a **maximum runtime** and a **stall limit** (`backend/app/jobs/defi
 | `sync_catalog`, `sync_orders`, `sync_inventory` | 18.5 min (worked out from the `SP_API_*` settings) | 1 hour | One page request may legitimately wait that long, counting rate-limit waits and the client's retries. A normal live run takes a few minutes. |
 | `sync_pricing`, `check_account_health`, `sync_ppc` | 5 min | 15 min | No live integration yet, so the work is local only. To revisit with their integrations. |
 | `cleanup_auth` | 5 min | 10 min | Bounded batches in the local database |
+| `reconcile_price_changes` | 5 min | 15 min | First classifies price changes interrupted by a killed process, then reads back prices of uncertain ones (every 15 min). Only a fresh, unambiguous read-back counts. Never resends anything |
+| `deliver_notifications` | 5 min | 15 min | Retries queued webhook notifications (every 15 min) |
 
 When a run goes past either limit:
 

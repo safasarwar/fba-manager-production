@@ -8,6 +8,7 @@ atomically with the change it describes.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -44,10 +45,15 @@ def log_audit(row: AuditLog) -> None:
              row.entity_id, row.outcome, row.mode)
 
 
-def record_audit(session_factory: sessionmaker, **fields) -> int:
+def record_audit(session_factory: sessionmaker, *,
+                 also: Callable[[Session, AuditLog], None] | None = None, **fields) -> int:
+    """`also(session, row)` adds related rows (e.g. an alert) in the SAME transaction."""
     session: Session
     with session_factory() as session:
         row = add_audit(session, **fields)
+        if also is not None:
+            session.flush()                 # row.id is known
+            also(session, row)
         session.commit()
         log_audit(row)
         return row.id

@@ -34,7 +34,7 @@ def test_mock_catalog_has_size_variations(tmp_path):
 def test_mock_price_update_persists_in_mock_state(tmp_path):
     api = MockSellingPartnerApi(42, tmp_path / "s.json")
     r = api.update_price("MOCK-YOGA-M", 41.49)
-    assert r.confirmed and r.is_mock and "MOCK" in r.message
+    assert r.kind == "confirmed" and r.is_mock and "MOCK" in r.message
     again = MockSellingPartnerApi(42, tmp_path / "s.json")
     assert next(i for i in again.list_catalog() if i.sku == "MOCK-YOGA-M").price == 41.49
 

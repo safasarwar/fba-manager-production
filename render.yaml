@@ -30,6 +30,8 @@ services:
         value: fba-manager-demo.onrender.com
       - key: CORS_ORIGINS
         value: https://fba-manager-demo.onrender.com
+      - key: SCHEDULER_ENABLED      # the free plan sleeps when idle: no reliable scheduling
+        value: "false"
       # Secrets: entered in the dashboard when the Blueprint is first applied, never in Git.
       - key: BOOTSTRAP_ADMIN_USERNAME
         sync: false

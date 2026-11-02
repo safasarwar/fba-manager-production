@@ -18,6 +18,8 @@ _PATTERNS = [
     re.compile(r"Atz[ar]\|[A-Za-z0-9_\-+/=.|%]+"),            # LWA access / refresh tokens
     re.compile(r"amzn1\.oa2-cs\.v1\.[A-Za-z0-9_\-.]+"),         # LWA client secrets
     re.compile(r"(?i)(client_secret|refresh_token|access_token)=([^&\s\"']+)"),
+    re.compile(r"ac_live_[A-Za-z0-9_\-.]+"),                    # Agent Central API keys
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9_\-.+/=~]+"),             # any bearer credential
 ]
 
 _secrets: set[str] = set()

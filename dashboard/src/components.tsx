@@ -54,6 +54,11 @@ const TONES: Record<string, Tone> = {
   critical: "critical", out_of_stock: "critical", failed: "critical", suspect: "critical", blocked: "critical",
   suppressed: "critical", Canceled: "serious", open: "warning",
   fresh: "good", stale: "warning", partial: "warning", never_run: "serious", unknown: "warning",
+  unsupported: "serious", dated: "good",
+  // price operations (backend app/operations.py)
+  verified: "good", resolved_applied: "good", resolved_not_applied: "neutral", not_sent: "neutral",
+  intent: "neutral", submitting: "neutral", confirmed: "neutral", uncertain: "critical",
+  mismatch: "critical",
 };
 const ICONS: Record<Tone, string> = { good: "✓", warning: "!", serious: "▲", critical: "✕", neutral: "•" };
 
@@ -189,8 +194,18 @@ function roundedTop(x: number, base: number, w: number, h: number, r: number) {
 
 const FRESHNESS_LABEL: Record<DataFreshness["status"], string> = {
   fresh: "fresh", stale: "stale", failed: "last sync failed", partial: "incomplete",
-  never_run: "never synced", unknown: "freshness unknown",
+  never_run: "never synced", unknown: "freshness unknown", unsupported: "not available",
 };
+
+/** The provider's documented source date, kept apart from our sync time. Never derived from a
+ * retrieval time: "unknown" says so when the provider gives none. */
+export function sourceText(f: DataFreshness): string | null {
+  if (f.source_status === "unknown") return "Amazon source date unknown";
+  if (f.source_as_of) {
+    return `Amazon data dated ${f.source_as_of}${f.source_status === "stale" ? " (stale)" : ""}`;
+  }
+  return null;
+}
 
 /** Relative age from the backend's own clock (age_minutes), so browser clock skew can't distort it. */
 export function ago(minutes: number | null): string {
@@ -225,7 +240,7 @@ export function FreshnessPanel({ items }: { items: DataFreshness[] }) {
           <li key={f.category}>
             <span className="fw-label">{f.label}</span> <FreshnessBadge f={f} />{" "}
             <span className="muted">{f.message}</span>
-            {f.last_success_at && <span className="muted small"> · {when(f.last_success_at)}</span>}
+            {f.last_success_at && <span className="muted small"> · synced {when(f.last_success_at)}</span>}
           </li>
         ))}
       </ul>
@@ -243,7 +258,9 @@ export function FreshnessStrip({ items, categories }: { items: DataFreshness[]; 
       <span className="muted">Data freshness:</span>
       {shown.map((f) => (
         <span key={f.category} className="fs-item" title={f.message}>
-          {f.label} <FreshnessBadge f={f} /> <span className="muted">{successText(f)}</span>
+          {f.label} <FreshnessBadge f={f} />{" "}
+          <span className="muted">{f.status === "unsupported" ? f.message : successText(f)}</span>
+          {sourceText(f) && <span className="muted"> · {sourceText(f)}</span>}
         </span>
       ))}
     </div>

@@ -110,6 +110,46 @@ class PriceChangeOut(BaseModel):
     request_id: str | None
     is_mock: bool
     health_gate: dict | None = None  # account-health gate state (app/health_gate.py)
+    emergency_stop: dict | None = None  # stop state seen by a dry run (app/emergency_stop.py)
+
+
+class PriceOperationOut(BaseModel):
+    """What the dashboard needs to see about one price change - nothing more: no actor, reason,
+    provider request id, claim tokens or buyer data."""
+    operation_id: str
+    sku: str
+    state: str
+    unresolved: bool          # uncertain / unconfirmed / mismatch: the SKU refuses changes
+    previous_price: float | None
+    requested_price: float
+    observed_price: float | None   # from a verified read-back (verified / mismatch)
+    category: str | None
+    created_at: datetime
+    submit_started_at: datetime | None
+    response_at: datetime | None
+    verified_at: datetime | None
+    finalized_at: datetime | None
+    next_step: str
+
+
+class PriceResolveIn(BaseModel):
+    applied: bool       # True: the requested price IS live (checked in Seller Central)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class EmergencyStopIn(BaseModel):
+    active: bool
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class EmergencyStopOut(BaseModel):
+    active: bool       # effective: also True when the state could not be read
+    readable: bool
+    reason: str | None
+    changed_by: str | None
+    changed_at: str | None
+    version: int | None
+    error: str | None
 
 
 class AccountHealthOut(ORM):
@@ -128,6 +168,7 @@ class AccountHealthOut(ORM):
 
 class AlertOut(ORM):
     id: int
+    dedupe_key: str      # the condition, e.g. "pricing:uncertain:<SKU>" (no secrets)
     category: str
     severity: str
     title: str

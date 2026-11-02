@@ -14,7 +14,7 @@ from app.integrations.base import MutationResult
 from app.models import AuditLog, JobLock, Product
 from app.services import pricing
 from app.services.pricing import PriceChangeConflict, PriceValidationError, change_price
-from tests.conftest import login
+from tests.conftest import ReadsBack, login
 
 SKU = "MOCK-YOGA-M"  # 39.99, floor 33.99, ceiling 47.99
 
@@ -44,7 +44,7 @@ def apply(c, price, api=None, **kw):
                         **kw)
 
 
-class StubApi:
+class StubApi(ReadsBack):
     is_mock = True
 
     def __init__(self, on_call=None):
@@ -54,6 +54,7 @@ class StubApi:
         self.calls.append((sku, price))
         if self.on_call:
             self.on_call()
+        self.land(sku, price)
         return MutationResult(True, "REQ-1", "ok", is_mock=True)
 
 

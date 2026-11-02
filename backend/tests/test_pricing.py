@@ -5,7 +5,7 @@ from app.integrations.base import MutationResult
 from app.models import AuditLog, Product
 from app.safety import MutationBlocked
 from app.services.pricing import PriceValidationError, UnconfirmedMutation, change_price
-from tests.conftest import ARMED, FAKE_SP_CREDS, make_settings, record_health
+from tests.conftest import ARMED, FAKE_SP_CREDS, ReadsBack, make_settings, record_health
 
 SKU = "MOCK-YOGA-M"  # base price 39.99, floor 33.99, ceiling 47.99
 
@@ -74,14 +74,20 @@ def test_same_price_in_live_mode_never_reaches_guard_or_amazon(live_container):
     assert out.outcome == "no_change" and api.calls == []
 
 
-class RecordingApi:
+class RecordingApi(ReadsBack):
+    """A live-style provider double: takes an idempotency key (live mode requires one).
+    A confirmed change lands, so the app's read-back can verify it."""
     is_mock = False
+    supports_idempotency = True
 
     def __init__(self, confirmed=True):
-        self.calls, self.confirmed = [], confirmed
+        self.calls, self.confirmed, self.keys = [], confirmed, []
 
-    def update_price(self, sku, price):
+    def update_price(self, sku, price, idempotency_key=None):
         self.calls.append((sku, price))
+        self.keys.append(idempotency_key)
+        if self.confirmed:
+            self.land(sku, price)
         return MutationResult(self.confirmed, "req-1", "pending", is_mock=False)
 
 

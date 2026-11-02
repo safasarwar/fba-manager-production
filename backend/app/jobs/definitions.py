@@ -1,4 +1,5 @@
-"""Built-in jobs. All of them are READ-ONLY with respect to the Amazon account.
+"""Built-in jobs. All of them are READ-ONLY with respect to the Amazon account (a job that ever
+changes it must go through the guarded client, app/mutation_gate.py, like every other caller).
 
 Each job pulls from an integration client (mock or live, chosen by APP_MODE), upserts into the
 local database, and raises / resolves alerts. Re-running a job is safe (idempotent upserts).
@@ -11,6 +12,7 @@ from datetime import timedelta
 
 from sqlalchemy import func, insert, select, update
 
+from app import outbox
 from app.auth.service import purge_auth_records
 from app.db import utcnow
 from app.jobs.runner import JobContext, JobDefinition
@@ -25,6 +27,7 @@ from app.models import (
     PriceSnapshot,
     Product,
 )
+from app.notifications import Notifier
 from app.services.alerts import resolve_cleared, upsert_alert
 from app.jobs.inventory_alerts import raise_inventory_alerts
 
@@ -40,9 +43,19 @@ def _live(name: str):
     return getattr(live_sp_api, name)
 
 
+def _agent_central(name: str):
+    from app.jobs import live_agent_central  # AMAZON_PROVIDER=agent_central only
+    return getattr(live_agent_central, name)
+
+
+def _live_sync(ctx: JobContext, name: str) -> dict:
+    """The live sync for the configured provider. Never falls back to another provider."""
+    return (_agent_central(name) if ctx.settings.uses_agent_central else _live(name))(ctx)
+
+
 def sync_catalog(ctx: JobContext) -> dict:
     if not ctx.settings.is_mock:
-        return _live("live_sync_catalog")(ctx)
+        return _live_sync(ctx, "live_sync_catalog")
     s, ds = ctx.session, ctx.settings.data_source
     items = ctx.clients.sp_api().list_catalog()
     existing = {p.sku: p for p in s.scalars(select(Product))}
@@ -78,7 +91,7 @@ def sync_catalog(ctx: JobContext) -> dict:
 
 def sync_orders(ctx: JobContext) -> dict:
     if not ctx.settings.is_mock:
-        return _live("live_sync_orders")(ctx)
+        return _live_sync(ctx, "live_sync_orders")
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     latest = s.scalar(select(func.max(Order.purchase_date)))
@@ -122,7 +135,7 @@ def sync_orders(ctx: JobContext) -> dict:
 
 def sync_inventory(ctx: JobContext) -> dict:
     if not ctx.settings.is_mock:
-        return _live("live_sync_inventory")(ctx)
+        return _live_sync(ctx, "live_sync_inventory")
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     rows = ctx.clients.sp_api().get_inventory()
@@ -139,6 +152,8 @@ def sync_inventory(ctx: JobContext) -> dict:
 
 
 def sync_pricing(ctx: JobContext) -> dict:
+    if ctx.settings.uses_agent_central:
+        return _agent_central("live_sync_pricing")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     now = utcnow()
     skus = list(s.scalars(select(Product.sku).where(Product.is_parent.is_(False))))
@@ -163,6 +178,8 @@ def sync_pricing(ctx: JobContext) -> dict:
 
 
 def check_account_health(ctx: JobContext) -> dict:
+    if ctx.settings.uses_agent_central:  # unsupported there: refuses, never estimates
+        return _agent_central("live_check_account_health")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     h = ctx.clients.sp_api().get_account_health()
     if h.account_health_rating < 200 or h.order_defect_rate >= 0.01:
@@ -196,6 +213,8 @@ def check_account_health(ctx: JobContext) -> dict:
 
 
 def sync_ppc(ctx: JobContext) -> dict:
+    if ctx.settings.uses_agent_central:  # not built for this provider: refuses
+        return _agent_central("live_sync_ppc")(ctx)
     s, ds = ctx.session, ctx.settings.data_source
     api = ctx.clients.ads_api()
     campaigns = api.list_campaigns()
@@ -246,6 +265,27 @@ def sync_ppc(ctx: JobContext) -> dict:
             "high_acos_alerts": len(active), "resolved_alerts": resolved}
 
 
+def reconcile_price_changes(ctx: JobContext) -> dict:
+    """Verify uncertain price changes by reading prices back (never resends anything); escalate
+    ones unverified past PRICE_UNCONFIRMED_ALERT_MINUTES. See services/pricing.py."""
+    from app.services import pricing
+    notifier = Notifier(ctx.settings)
+    # First classify operations whose process died (not_sent / uncertain / applied).
+    recovered = pricing.recover_interrupted_operations(ctx.session_factory, ctx.settings,
+                                                       notifier=notifier)
+    counts, queued = pricing.reconcile_price_changes(
+        ctx.session, ctx.settings, ctx.clients.sp_api, checkpoint=ctx.checkpoint,
+        job_run_id=ctx.run_id)
+    if queued:
+        outbox.deliver_pending(ctx.session_factory, notifier, ids=queued)
+    return {**counts, "recovered": recovered}
+
+
+def deliver_notifications(ctx: JobContext) -> dict:
+    """Retry queued notifications whose webhook delivery has not succeeded (app/outbox.py)."""
+    return outbox.deliver_pending(ctx.session_factory, Notifier(ctx.settings), limit=50)
+
+
 def cleanup_auth(ctx: JobContext) -> dict:
     """Housekeeping only (local tables, never Amazon): bounded, safe to repeat."""
     return purge_auth_records(ctx.session, ctx.settings, utcnow())
@@ -261,9 +301,14 @@ def cleanup_auth(ctx: JobContext) -> dict:
 #    at most 50 pages per run (in practice the 20-request burst, then the run pauses because the
 #    next slot is beyond SP_API_MAX_WAIT_SECONDS); listings and inventory snapshots read at most
 #    200 pages at 5 and 2 requests/s (well under 2 minutes without retries).
-#  * Pricing, account health and PPC have no live integration yet (live mode refuses at once),
-#    so their work is local: 5 min without progress or 15 min in total is already abnormal.
-#    Revisit these limits together with their live integrations.
+#  * Pricing, account health and PPC have no live SP-API integration yet (live mode refuses at
+#    once), so their work is local: 5 min without progress or 15 min in total is already
+#    abnormal. With AMAZON_PROVIDER=agent_central, pricing makes one live read per ASIN and
+#    checkpoints before each; a single read held up for more than 5 min by throttling and
+#    retries is cancelled by the watchdog, and the run saves nothing (pricing is all-or-nothing).
+#    The other Agent Central syncs keep the default stall limit, which is longer than one read's
+#    worst case. Account health and PPC refuse at once there. Revisit these limits together with
+#    their live integrations.
 #  * cleanup_auth only deletes bounded batches (1000 rows) in the local database.
 LOCAL_ONLY = dict(max_runtime_seconds=900, stall_seconds=300)
 
@@ -285,9 +330,15 @@ JOBS: dict[str, JobDefinition] = {
         JobDefinition("cleanup_auth", "Delete expired sessions and stale login throttles",
                       cleanup_auth, interval_minutes=60, max_runtime_seconds=600,
                       stall_seconds=300),
+        JobDefinition("reconcile_price_changes",
+                      "Verify uncertain price changes by reading prices back (never resends)",
+                      reconcile_price_changes, interval_minutes=15, **LOCAL_ONLY),
+        JobDefinition("deliver_notifications", "Retry queued webhook notifications",
+                      deliver_notifications, interval_minutes=15, **LOCAL_ONLY),
     ]
 }
 
 # Order matters: catalog before inventory/pricing, orders before inventory (velocity).
 SEED_ORDER = ["sync_catalog", "sync_orders", "sync_inventory", "sync_pricing",
-              "check_account_health", "sync_ppc", "cleanup_auth"]
+              "check_account_health", "sync_ppc", "cleanup_auth", "reconcile_price_changes",
+              "deliver_notifications"]

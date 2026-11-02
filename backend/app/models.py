@@ -311,6 +311,75 @@ class JobLock(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
 
 
+class EmergencyStop(Base):
+    """The application-wide emergency stop (app/emergency_stop.py). Exactly one row (id 1),
+    written only for a brand-new database or by migration 4 for one that predates the stop; a
+    missing table or row, or an invalid row, counts as STOPPED and is never silently recreated.
+    Kept, not rolled back, by a restore (app/backup.py)."""
+
+    __tablename__ = "emergency_stop"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    active: Mapped[bool] = mapped_column(Boolean)
+    reason: Mapped[str | None] = mapped_column(Text)
+    changed_by: Mapped[str] = mapped_column(String(64))
+    changed_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    version: Mapped[int] = mapped_column(Integer, default=0)  # +1 per change
+
+
+class PriceOperation(Base):
+    """One real price change, from its durable intent to its outcome (app/operations.py).
+    Holds only what is needed to recover and verify it: no credentials, no buyer data."""
+
+    __tablename__ = "price_operations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    sku: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str] = mapped_column(String(32))          # set_price
+    scope: Mapped[str] = mapped_column(String(16))           # pricing
+    expected_before: Mapped[float | None] = mapped_column(Float)
+    target: Mapped[float] = mapped_column(Float)
+    actor: Mapped[str] = mapped_column(String(64))
+    job_run_id: Mapped[int | None] = mapped_column(Integer)
+    reason: Mapped[str | None] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(String(8))
+    # intent / blocked / not_sent / submitting / failed / uncertain / unconfirmed / confirmed /
+    # applied / verified / mismatch / resolved_applied / resolved_not_applied
+    state: Mapped[str] = mapped_column(String(24), index=True)
+    claim_key: Mapped[str] = mapped_column(String(64))
+    claim_owner: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str | None] = mapped_column(String(128))  # provider's id; not secret
+    detail: Mapped[dict | None] = mapped_column(JSON)            # category / error type only
+    outcome_audit_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    submit_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    response_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    finalized_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
+class NotificationOutbox(Base):
+    """Durable queue of outbound notifications (app/outbox.py): written in the same transaction
+    as the alert or decision it reports, delivered and retried afterwards."""
+
+    __tablename__ = "notification_outbox"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    dedupe_key: Mapped[str] = mapped_column(String(200), index=True)
+    alert_id: Mapped[int | None] = mapped_column(Integer)
+    severity: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(255))
+    message: Mapped[str] = mapped_column(Text)
+    data: Mapped[dict | None] = mapped_column(JSON)
+    # pending / sending / delivered / unconfigured (no webhook) / failed (gave up)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_error: Mapped[str | None] = mapped_column(String(200))
+    data_source: Mapped[str] = mapped_column(String(8))
+
+
 class AuditLog(Base):
     """Append-only record of every account-affecting decision, including refused ones."""
 
@@ -323,7 +392,8 @@ class AuditLog(Base):
     entity_id: Mapped[str | None] = mapped_column(String(64))
     mode: Mapped[str] = mapped_column(String(8))
     outcome: Mapped[str] = mapped_column(String(16))
-    # proposed / applied / blocked / rejected / failed / unconfirmed / succeeded
+    # proposed / applied / blocked / rejected / failed / unconfirmed / uncertain / succeeded /
+    # no_change / mismatch / not_applied
     before: Mapped[dict | None] = mapped_column(JSON)
     after: Mapped[dict | None] = mapped_column(JSON)
     details: Mapped[dict | None] = mapped_column(JSON)

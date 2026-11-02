@@ -436,8 +436,8 @@ def test_existing_database_gets_the_rate_limit_table_with_backup(tmp_path):
         tables = {r[0] for r in conn.execute(text("select name from sqlite_master"))}
         version = conn.execute(text(
             "select value from app_meta where key = 'schema_version'")).scalar()
-    assert "api_rate_limits" in tables and version == str(db_module.LATEST_SCHEMA_VERSION) == "3"
-    (backup,) = s.resolved_backup_dir.glob("*pre-migration-v2-to-v3*.db")
+    assert "api_rate_limits" in tables and version == str(db_module.LATEST_SCHEMA_VERSION) == "4"
+    (backup,) = s.resolved_backup_dir.glob("*pre-migration-v2-to-v4*.db")
     assert inspect(backup)["schema_version"] == "2"
     assert ApiRateLimit.__tablename__ == "api_rate_limits"
     c2.engine.dispose()

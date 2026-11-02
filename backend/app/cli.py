@@ -27,6 +27,19 @@ Database (SQLite):
                          audit history, rate limits and lockouts are kept; the
                          current database is backed up first
 
+Safety:
+  emergency-stop status                     show the application-wide emergency stop
+  emergency-stop on|off --reason TEXT       switch it (audited; effective at once in every
+                                            process; requests already sent are NOT recalled)
+  price-change-resolve SKU --applied|--not-applied --reason TEXT
+                         record the checked real outcome of an uncertain / mismatched price
+                         change (after looking at Seller Central); nothing is sent
+  price-operations [--unresolved]
+                         list real price changes (state, prices, timestamps, next step);
+                         read-only - e.g. to record them before any rollback
+  recover-operations     classify price changes interrupted by a killed process (also done at
+                         start-up and by reconcile_price_changes); never resends anything
+
 SP-API (read-only; never run without the account owner's approval):
   sp-api-check [--operation listings|inventory] [--confirm]
                          without --confirm only prints the plan and sends nothing (exit 9)
@@ -202,6 +215,20 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("restore-db")
     rs.add_argument("file")
     rs.add_argument("--yes", action="store_true", help="confirm the app is stopped")
+    es = sub.add_parser("emergency-stop")
+    es.add_argument("action", choices=["status", "on", "off"])
+    es.add_argument("--reason", help="required for on / off (3-500 characters)")
+    pr = sub.add_parser("price-change-resolve")
+    pr.add_argument("sku")
+    outcome = pr.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--applied", action="store_true",
+                         help="the requested price IS live on the marketplace")
+    outcome.add_argument("--not-applied", action="store_true",
+                         help="the requested price is NOT live")
+    pr.add_argument("--reason", required=True)
+    sub.add_parser("recover-operations")
+    po = sub.add_parser("price-operations")
+    po.add_argument("--unresolved", action="store_true")
     ck = sub.add_parser("sp-api-check")
     ck.add_argument("--operation", choices=["listings", "inventory"], default="listings")
     ck.add_argument("--confirm", action="store_true",
@@ -225,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
         except (UserAdminError, PasswordPolicyError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 2
+
+    if args.cmd in ("emergency-stop", "price-change-resolve", "recover-operations",
+                    "price-operations"):
+        return _safety_command(c, args)
 
     if args.cmd == "status":
         with c.session_factory() as s:
@@ -256,6 +287,46 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd in ("run-due", "scheduler"):
         return _scheduler_command(c, args)
     return 0
+
+
+def _safety_command(c, args) -> int:
+    """Shell access to the server is the authorization here, as for the user commands."""
+    from app import emergency_stop, outbox
+    from app.services.pricing import recover_interrupted_operations, resolve_price_change
+
+    actor = f"cli:{getpass.getuser()}"
+    try:
+        if args.cmd == "price-operations":
+            from app.api.routes import operation_out
+            from app.models import PriceOperation
+            from app.operations import UNRESOLVED
+            with c.session_factory() as s:
+                q = select(PriceOperation).where(PriceOperation.mode == c.settings.data_source)
+                if args.unresolved:
+                    q = q.where(PriceOperation.state.in_(UNRESOLVED))
+                _print([operation_out(op).model_dump(mode="json")
+                        for op in s.scalars(q.order_by(PriceOperation.id))])
+            return 0
+        if args.cmd == "recover-operations":
+            _print(recover_interrupted_operations(c.session_factory, c.settings,
+                                                  notifier=c.notifier))
+            return 0
+        if args.cmd == "price-change-resolve":
+            _print(resolve_price_change(c.session_factory, c.settings, sku=args.sku,
+                                        applied=args.applied, reason=args.reason, actor=actor))
+            return 0
+        if args.action == "status":
+            _print(emergency_stop.read_state(c.session_factory).to_dict())
+            return 0
+        state, outcome, audit_id = emergency_stop.set_stop(
+            c.session_factory, c.settings, active=args.action == "on", reason=args.reason or "",
+            actor=actor, via="cli")
+        outbox.deliver_pending(c.session_factory, c.notifier)
+        _print({**state.to_dict(), "outcome": outcome, "audit_id": audit_id})
+        return 0
+    except (ValueError, LookupError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
 
 
 EXIT_INTERRUPTED = 130  # conventional "terminated by Ctrl+C"

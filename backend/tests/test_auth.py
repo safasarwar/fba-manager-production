@@ -208,7 +208,26 @@ def test_account_changes_sign_the_user_out(app_client, seeded, change):
 # --- roles ---------------------------------------------------------------------------------
 
 
-def _attempt_all(tc):
+RESOLVE_SKU = "MOCK-TEE-L"   # not used by the price attempts below
+
+
+def _seed_uncertain_operation(container, sku=RESOLVE_SKU):
+    """An unresolved operation, so that resolving it can succeed for an allowed role."""
+    from app.db import utcnow
+    from app.models import PriceOperation
+    now = utcnow()
+    with container.session_factory() as s:
+        s.add(PriceOperation(operation_id="role-check-" + sku.lower(), sku=sku, action="set_price",
+                             scope="pricing", expected_before=26.99, target=27.49, actor="t",
+                             reason="role check", mode="mock", state="uncertain",
+                             claim_key="price_change:0", claim_owner="dead", created_at=now,
+                             submit_started_at=now, updated_at=now))
+        s.commit()
+
+
+def _attempt_all(tc, container=None):
+    if container is not None:
+        _seed_uncertain_operation(container)
     alert_id = next(a["id"] for a in tc.get("/api/alerts").json() if a["status"] == "open")
     return {
         "read": tc.get("/api/overview").status_code,
@@ -220,20 +239,27 @@ def _attempt_all(tc):
         "pricing:apply": tc.post("/api/pricing/MOCK-TEE-M/price-change",
                                  json={"new_price": 25.99, "reason": "apply",
                                        "dry_run": False}).status_code,
+        "pricing:resolve": tc.post(f"/api/pricing/{RESOLVE_SKU}/resolve", json={
+            "applied": False, "reason": "checked Seller Central"}).status_code,
+        # after the price attempts: switching the stop on must not affect them
+        "emergency_stop:activate": tc.post("/api/emergency-stop", json={
+            "active": True, "reason": "role check"}).status_code,
+        "emergency_stop:deactivate": tc.post("/api/emergency-stop", json={
+            "active": False, "reason": "role check"}).status_code,
     }
 
 
 @pytest.mark.parametrize("role", ["viewer", "operator", "admin"])
 def test_role_permissions_are_enforced_by_the_backend(app_client, seeded, role):
     login(app_client, seeded, role)
-    got = _attempt_all(app_client)
+    got = _attempt_all(app_client, seeded)
     expected = {perm: 200 if role in roles else 403 for perm, roles in PERMISSIONS.items()}
     assert got == expected
 
 
 def test_forbidden_actions_change_nothing(app_client, seeded):
     login(app_client, seeded, "viewer")
-    _attempt_all(app_client)
+    _attempt_all(app_client, seeded)
     with seeded.session_factory() as s:
         assert s.scalar(select(Alert).where(Alert.status == "acknowledged")) is None
     assert not seeded.settings.mock_state_path.exists()
@@ -262,10 +288,12 @@ def test_csrf_protection(app_client, seeded):
 
 def test_actions_are_attributed_to_the_logged_in_user(app_client, seeded):
     login(app_client, seeded, "admin", username="owner-admin")
-    _attempt_all(app_client)
+    _attempt_all(app_client, seeded)
     by_action = {a.action: a.actor for a in audits(seeded) if a.action != "user_create"}
     assert by_action == {"login": "owner-admin", "alert_acknowledge": "owner-admin",
-                         "job_run_manual": "owner-admin", "price_change": "owner-admin"}
+                         "job_run_manual": "owner-admin", "price_change": "owner-admin",
+                         "emergency_stop": "owner-admin",
+                         "price_change_reconcile": "owner-admin"}
 
 
 # --- environment & live-mode safety --------------------------------------------------------

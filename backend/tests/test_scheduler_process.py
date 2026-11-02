@@ -399,6 +399,32 @@ def test_real_second_scheduler_cli_exits_cleanly_without_running_anything(db, dr
     p.communicate(timeout=30)
 
 
+def test_real_cli_scheduler_waiting_between_ticks_stops_at_once(db, tmp_path):
+    """The deployed loop (`app.cli scheduler`, default 60 s tick) must act on one stop signal
+    while it waits for the next tick, not when the tick ends: the supervisor allows 20 s. On
+    Windows a signal cannot interrupt an Event.wait, so a single long wait delayed it."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SP_API", "ADS_API", "LIVE_"))}
+    env.update(APP_MODE="mock", DATA_DIR=str(tmp_path / "data"), LOG_DIR=str(tmp_path / "logs"),
+               JOB_LOCK_TTL_SECONDS="5")
+    p = _spawn([sys.executable, "-m", "app.cli", "scheduler"], env=env)
+    try:
+        n_jobs = len(db.runner.registry)
+        _wait_for(lambda: (lambda rs: len(rs) >= n_jobs and all(r.status != "running" for r in rs))(
+            [r for r in runs(db) if r.trigger == "scheduler"]),
+            timeout=STARTUP_TIMEOUT, what="the first scheduled pass", child=p)
+        time.sleep(3)                                     # now idle inside the 60 s tick wait
+        begun = time.monotonic()
+        _stop_signal(p)
+        out, _ = p.communicate(timeout=15)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.communicate(timeout=30)
+    assert p.returncode == 0, out
+    assert time.monotonic() - begun < 10, out
+    assert lock_rows(db) == {}                            # ownership released on the way out
+
+
 def test_real_hard_kill_is_recovered_after_the_lock_ttl(db, driver):
     p = driver()
     _wait_for(lambda: meta(db, "page"), timeout=STARTUP_TIMEOUT, what="the job working",

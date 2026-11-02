@@ -18,12 +18,14 @@ from app.integrations.base import (
     AccountHealthDTO,
     CatalogItem,
     InventoryDTO,
-    MutationResult,
     OrderDTO,
     OrderItemDTO,
-    PermanentIntegrationError,
     PriceQuoteDTO,
+    ProviderPricePreview,
+    WriteResult,
 )
+
+MARKETPLACE_ID = "ATVPDKIKX0DER"   # the mock stands in for amazon.com (the settings default)
 from app.integrations.mock_catalog import (
     CHILDREN,
     MOCK_BRAND,
@@ -58,14 +60,33 @@ class MockMarketplaceState:
         with _state_lock:
             data = self._read()
             data.setdefault("price_overrides", {})[sku] = price
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            tmp.replace(self.path)
+            self._write(data)
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def set_price_once(self, sku: str, price: float, key: str | None) -> bool:
+        """Apply unless `key` was used before (the mock's idempotency record, kept for as long
+        as this state file exists). Returns False - and changes nothing - for a reused key."""
+        with _state_lock:
+            data = self._read()
+            seen = data.setdefault("idempotency_keys", [])
+            if key is not None and key in seen:
+                return False
+            if key is not None:
+                seen.append(key)
+            data.setdefault("price_overrides", {})[sku] = price
+            self._write(data)
+            return True
 
 
 class MockSellingPartnerApi:
     is_mock = True
+    supports_idempotency = True   # keys are remembered in the mock state file
+    supports_preview = True
 
     def __init__(self, seed: int, state_path: Path, now: datetime | None = None):
         self.seed = seed
@@ -175,6 +196,7 @@ class MockSellingPartnerApi:
             if c is None:
                 continue
             rng = random.Random(f"price-{self.seed}-{sku}-{today.isoformat()}")
+            observed_at = datetime.now(UTC)  # read from the mock marketplace state right now
             ours = self._price(sku, c.price)
             # A competitor undercuts the base price on roughly a quarter of SKUs on a given day.
             competitor = round(c.price * (1 - rng.uniform(0.02, 0.07)) if rng.random() < 0.25
@@ -184,7 +206,7 @@ class MockSellingPartnerApi:
                 PriceQuoteDTO(
                     sku=sku, our_price=ours, buy_box_price=ours if has_buy_box else competitor,
                     lowest_competitor_price=competitor, has_buy_box=has_buy_box,
-                    offer_count=rng.randint(1, 8),
+                    offer_count=rng.randint(1, 8), observed_at=observed_at,
                 )
             )
         return out
@@ -204,12 +226,27 @@ class MockSellingPartnerApi:
 
     # --- writes (mock marketplace only) ------------------------------------------------------
 
-    def update_price(self, sku: str, new_price: float) -> MutationResult:
+    def preview_price(self, sku: str, new_price: float) -> ProviderPricePreview:
+        """Read-only: reports what update_price would change. Nothing is written."""
+        c = next((c for c in CHILDREN if c.sku == sku), None)
+        if c is None:
+            return ProviderPricePreview(sku=sku, marketplace_id=MARKETPLACE_ID, current_price=None,
+                                        proposed_price=round(new_price, 2),
+                                        warnings=(f"Unknown mock SKU {sku}",), blocking=True)
+        return ProviderPricePreview(sku=sku, marketplace_id=MARKETPLACE_ID,
+                                    current_price=self._price(sku, c.price),
+                                    proposed_price=round(new_price, 2))
+
+    def update_price(self, sku: str, new_price: float, *,
+                     idempotency_key: str | None = None) -> WriteResult:
         if sku not in {c.sku for c in CHILDREN}:
-            raise PermanentIntegrationError(f"Unknown mock SKU {sku}")
-        self.state.set_price(sku, round(new_price, 2))
-        return MutationResult(
-            confirmed=True, request_id=f"MOCK-REQ-{uuid.uuid4().hex[:12]}",
-            message="Applied to the MOCK marketplace only. Amazon was not contacted.",
-            is_mock=True,
-        )
+            # Validation before anything is written: the mock's contract rules a change out.
+            return WriteResult(kind="rejected", message=f"Unknown mock SKU {sku}", is_mock=True,
+                               mutation_ruled_out=True)
+        if not self.state.set_price_once(sku, round(new_price, 2), idempotency_key):
+            return WriteResult(kind="duplicate_blocked", is_mock=True,
+                               message="This idempotency key was already used; nothing new "
+                                       "was applied to the MOCK marketplace.")
+        return WriteResult(kind="confirmed", request_id=f"MOCK-REQ-{uuid.uuid4().hex[:12]}",
+                           message="Applied to the MOCK marketplace only. Amazon was not "
+                                   "contacted.", is_mock=True)

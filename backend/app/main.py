@@ -17,6 +17,7 @@ from app.api.routes import public_router, router
 from app.auth.bootstrap import bootstrap_users
 from app.config import Settings, get_settings
 from app.container import Container, build_container
+from app.emergency_stop import EmergencyStopActive, InvalidStopReason, check_state_on_startup
 from app.health_gate import AccountHealthBlocked
 from app.integrations.base import (
     IntegrationError,
@@ -25,7 +26,12 @@ from app.integrations.base import (
 )
 from app.logging_setup import configure_logging
 from app.safety import MutationBlocked
-from app.services.pricing import PriceChangeConflict, PriceValidationError, UnconfirmedMutation
+from app.services.pricing import (
+    PriceChangeConflict,
+    PriceValidationError,
+    UnconfirmedMutation,
+    recover_interrupted_operations,
+)
 
 log = logging.getLogger("fba.api")
 
@@ -55,6 +61,10 @@ def create_app(settings: Settings | None = None, container: Container | None = N
                  __version__, settings.app_mode.value.upper(), settings.resolved_database_url,
                  settings.environment.value, settings.mock_locked)
         container.runner.recover_abandoned()  # runs left `running` by a killed process
+        check_state_on_startup(container.session_factory, settings)   # alerts if unknown
+        # Price changes interrupted by a killed process: not_sent / uncertain / applied.
+        recover_interrupted_operations(container.session_factory, settings,
+                                       notifier=container.notifier)
         if settings.is_mock and settings.mock_auto_seed and container.is_empty():
             log.info("Mock database is empty - seeding fictional demo data")
             container.seed_mock_data(trigger="auto_seed")
@@ -110,6 +120,16 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         return JSONResponse(status_code=403, content={
             "error": "account_health_blocked", "detail": str(e),
             "mode": settings.app_mode.value, "health_gate": e.result.to_dict()})
+
+    @app.exception_handler(EmergencyStopActive)
+    async def _stopped(_r, e: EmergencyStopActive):
+        return JSONResponse(status_code=403, content={
+            "error": "emergency_stop_active", "detail": str(e),
+            "mode": settings.app_mode.value, "emergency_stop": e.state.to_dict()})
+
+    @app.exception_handler(InvalidStopReason)
+    async def _bad_reason(_r, e):
+        return err(422, "validation_failed", e)
 
     @app.exception_handler(MutationBlocked)
     async def _blocked(_r, e: MutationBlocked):

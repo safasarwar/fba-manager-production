@@ -37,6 +37,10 @@ REQUIRED = {
 
 class LiveSellingPartnerApi:
     is_mock = False
+    # Not built: no idempotency or preview contract exists, so live mode refuses its writes
+    # even before the not-implemented error (services/pricing.py).
+    supports_idempotency = False
+    supports_preview = False
 
     def __init__(self, settings: Settings):
         missing = [env for env, attr in REQUIRED.items() if getattr(settings, attr) is None]
@@ -67,5 +71,6 @@ class LiveSellingPartnerApi:
     def get_account_health(self) -> AccountHealthDTO:
         self._not_implemented("get_account_health")
 
-    def update_price(self, sku: str, new_price: float) -> MutationResult:
+    def update_price(self, sku: str, new_price: float, *,
+                     idempotency_key: str | None = None) -> MutationResult:
         self._not_implemented("update_price")

@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 
 from app.db import utcnow
 from app.jobs.scheduler import run_due
-from app.models import Alert, InventorySnapshot, Order, PpcDailyMetric, Product
+from app.models import Alert, InventorySnapshot, JobRun, Order, PpcDailyMetric, Product
 from app.services.inventory import classify, compute_replenishment
 
 
@@ -72,7 +72,18 @@ def test_inventory_alert_not_duplicated(seeded):
         assert s.scalar(select(func.count()).select_from(InventorySnapshot)) == 34  # 2 snapshots
 
 
+def seed_runs_just_now(c) -> None:
+    """The seeded template is made once per test session; re-date its runs to now so that
+    "everything just ran during seeding" holds however long the session has been running
+    (the shortest job interval is 15 minutes)."""
+    with c.session_factory() as s:
+        for run in s.scalars(select(JobRun)):
+            run.started_at = utcnow()
+        s.commit()
+
+
 def test_scheduler_runs_due_jobs_once(seeded):
+    seed_runs_just_now(seeded)
     assert run_due(seeded.runner) == []  # everything just ran during seeding
     later = utcnow() + timedelta(hours=7)
     first = run_due(seeded.runner, now=later)

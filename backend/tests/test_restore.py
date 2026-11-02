@@ -452,7 +452,7 @@ def test_legacy_backups_restore_and_then_migrate_keeping_the_carried_state(live,
     c2 = build_container(live.settings)                   # the next start migrates it
     with c2.engine.connect() as conn:
         assert conn.execute(text(
-            "select value from app_meta where key = 'schema_version'")).scalar() == "3"
+            "select value from app_meta where key = 'schema_version'")).scalar() == "4"
     c2.engine.dispose()
     assert rows(db_file(live), "select * from api_rate_limits") == current_limits
 

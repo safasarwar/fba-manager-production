@@ -126,13 +126,51 @@ def _create_table(table: str) -> Callable[[Connection], None]:
 # schema created by `create_all` up to release 0.1.x. To change the schema later: append
 # (N, "...", fn) where fn issues ALTER TABLE / data fixes against an EXISTING database; new
 # databases get the latest schema from create_all and are stamped with the latest version.
+def _seed_emergency_stop(conn: Connection, reason: str) -> None:
+    conn.execute(Base.metadata.tables["emergency_stop"].insert().values(
+        id=1, active=False, reason=reason, changed_by="system", changed_at=utcnow(), version=0))
+
+
+def _migrate_v4(conn: Connection) -> None:
+    """Emergency stop, notification outbox, price-operation records. The stop row is written
+    ("off") only when the table does not exist yet: a database from before the stop never had
+    one. An existing table - even an empty one - is left as it is (missing row = STOPPED)."""
+    if "emergency_stop" not in set(inspect(conn).get_table_names()):
+        Base.metadata.tables["emergency_stop"].create(conn)
+        _seed_emergency_stop(conn, "created by migration 4: this database predates the stop")
+    for table in ("notification_outbox", "price_operations"):
+        Base.metadata.tables[table].create(conn, checkfirst=True)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "baseline schema (release 0.1.x)", lambda conn: None),
     (2, "job_runs.lock_owner (abandoned-run recovery)",
      _add_column("job_runs", "lock_owner", "VARCHAR(64)")),
     (3, "api_rate_limits (rate limits shared between processes)", _create_table("api_rate_limits")),
+    (4, "emergency_stop, notification_outbox, price_operations (S1/S2 safety state)",
+     _migrate_v4),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
+# Tables that only a NEW database or a migration may create. For an existing database, create_all
+# skips them: a missing emergency_stop table must stay missing (it blocks every mutation) rather
+# than come back as an empty, "unknown" one or - worse - as "off".
+MIGRATION_OWNED_TABLES = frozenset({"emergency_stop"})
+
+
+class SchemaInvalidError(RuntimeError):
+    """The schema version stamp is not a number: the database cannot be trusted."""
+
+
+def _has_later_schema(engine: Engine) -> bool:
+    """Signs of schema v2+ that only a migration adds to an existing database (create_all never
+    alters an existing table): job_runs.lock_owner (v2)."""
+    insp = inspect(engine)
+    return (insp.has_table("job_runs")
+            and "lock_owner" in {c["name"] for c in insp.get_columns("job_runs")})
+
+
+def _latest_version() -> int:
+    return MIGRATIONS[-1][0]  # read at call time (tests and future releases patch MIGRATIONS)
 
 
 def init_db(engine: Engine, data_mode: str, backup_dir: Path | None = None) -> None:
@@ -158,14 +196,32 @@ def init_db(engine: Engine, data_mode: str, backup_dir: Path | None = None) -> N
             )
         # New database: create_all already built the latest schema. Existing database from
         # before versioning: it is at the baseline.
+        latest = _latest_version()
+        if session.get(models.AppMeta, "schema_version") is None and _has_later_schema(engine):
+            # Unstamped is legitimate only for a release-0.1 (baseline) database. One that
+            # already has later-schema features lost its stamp: treating it as v1 would re-run
+            # migrations - and could seed the emergency stop "off". Refuse instead.
+            raise SchemaInvalidError(
+                "The database has no schema version stamp but contains schema from a later "
+                "release; refusing to open it. Restore a verified backup.")
         row = _stamp(session, models.AppMeta, "schema_version",
-                     str(LATEST_SCHEMA_VERSION if is_new else 1))
-        version = int(row.value)
+                     str(latest if is_new else 1))
+        try:
+            version = int(row.value)
+        except (TypeError, ValueError):
+            raise SchemaInvalidError(
+                f"The database's schema version stamp {row.value!r} is not a number; refusing "
+                "to open it. Restore a verified backup.") from None
+        if version < 1:
+            raise SchemaInvalidError(f"The database's schema version {version} is not valid; "
+                                     "refusing to open it. Restore a verified backup.")
 
-    if version > LATEST_SCHEMA_VERSION:
+    if version > latest:
+        # Also what stops an OLDER release from writing to the marketplace without the safety
+        # state (emergency stop, operation records) a newer release relies on.
         raise SchemaTooNewError(
             f"Database schema version {version} is newer than this release supports "
-            f"({LATEST_SCHEMA_VERSION}). Deploy the newer release or restore a matching backup.")
+            f"({latest}). Deploy the newer release or restore a matching backup.")
     pending = [m for m in MIGRATIONS if m[0] > version]
     if not pending:
         return
@@ -179,7 +235,7 @@ def init_db(engine: Engine, data_mode: str, backup_dir: Path | None = None) -> N
     backup = None
     if db_file is not None and backup_dir is not None:
         backup = backup_database(db_file, backup_dir,
-                                 label=f"pre-migration-v{version}-to-v{LATEST_SCHEMA_VERSION}")
+                                 label=f"pre-migration-v{version}-to-v{latest}")
     log = logging.getLogger("fba.db")
     for number, description, migrate in pending:
         try:
@@ -231,12 +287,27 @@ def _exclusive(engine: Engine) -> Iterator[Connection]:
 
 def _create_all(engine: Engine) -> None:
     """Create missing tables and indexes in one serialised transaction (IF NOT EXISTS), so
-    several processes starting at once cannot race ("table already exists")."""
+    several processes starting at once cannot race ("table already exists").
+
+    Whether the database is NEW is decided inside that transaction (no app_meta yet), so exactly
+    one process seeds it. Only a new database gets MIGRATION_OWNED_TABLES here - with the
+    emergency stop "off", the true state of a database that never existed. For an existing
+    database they come only from migrations; a missing one is never recreated here."""
     with _exclusive(engine) as conn:
+        existing = set(inspect(conn).get_table_names())
+        new_database = "app_meta" not in existing
         for table in Base.metadata.sorted_tables:
+            if table.name in MIGRATION_OWNED_TABLES and not new_database:
+                continue
             conn.execute(CreateTable(table, if_not_exists=True))
             for index in table.indexes:
                 conn.execute(CreateIndex(index, if_not_exists=True))
+        if new_database:
+            _seed_emergency_stop(conn, None)
+            # Stamped in the same transaction: no other process can ever see this database
+            # without its version (and mistake it for an unversioned legacy one).
+            conn.execute(text("insert into app_meta (key, value) values ('schema_version', :v)"),
+                         {"v": str(_latest_version())})
 
 
 def _stamp(session, model, key: str, value: str):

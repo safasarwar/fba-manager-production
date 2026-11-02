@@ -22,8 +22,8 @@ def configure_logging(settings: Settings) -> None:
     root.setLevel(settings.log_level.upper())
     console = logging.StreamHandler()
     console.setFormatter(fmt)
-    file = RotatingFileHandler(settings.log_dir / "fba.log", maxBytes=5_000_000, backupCount=5,
-                               encoding="utf-8")
+    file = RotatingFileHandler(settings.log_dir / settings.log_file, maxBytes=5_000_000,
+                               backupCount=5, encoding="utf-8")
     file.setFormatter(fmt)
     root.addHandler(console)
     root.addHandler(file)

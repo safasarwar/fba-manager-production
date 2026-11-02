@@ -37,7 +37,13 @@ PERMISSIONS: dict[str, frozenset[str]] = {
     "jobs:run": frozenset({"operator", "admin"}),
     "pricing:propose": frozenset({"operator", "admin"}),   # dry runs
     "pricing:apply": frozenset({"admin"}),
+    # Recording the checked real outcome of an uncertain / mismatched change (nothing is sent).
+    "pricing:resolve": frozenset({"admin"}),
     "audit:read": frozenset({"admin"}),
+    # Stopping is always safe, so operators may do it; lifting the stop is admin-only (and in
+    # live mode also needs a two-factor-verified session, see api/routes.py).
+    "emergency_stop:activate": frozenset({"operator", "admin"}),
+    "emergency_stop:deactivate": frozenset({"admin"}),
 }
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")

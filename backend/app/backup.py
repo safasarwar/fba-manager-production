@@ -238,6 +238,42 @@ def _carry_rows(live: sqlite3.Connection, staging: sqlite3.Connection, table: st
     return len(rows)
 
 
+def _live_stop_readable(live: sqlite3.Connection) -> bool:
+    """Same validity rule as app/emergency_stop.read_state: one row, flag exactly 0 or 1."""
+    try:
+        row = live.execute("select active, changed_at from emergency_stop where id = 1"
+                           ).fetchone()
+    except sqlite3.Error:
+        return False
+    return (row is not None and type(row[0]) is int and row[0] in (0, 1)
+            and row[1] is not None)
+
+
+def _carry_stop(live: sqlite3.Connection, staging: sqlite3.Connection, actor: str,
+                now: datetime) -> int:
+    """Keep the CURRENT emergency-stop state. If it cannot be read (table or row missing,
+    invalid), the restored database gets the stop ACTIVE - never the backup's state, which may
+    be "off". Returns the number of rows carried / written."""
+    if _live_stop_readable(live):
+        return _carry_rows(live, staging, "emergency_stop")
+    if "emergency_stop" not in _tables(staging):
+        from sqlalchemy.dialects import sqlite as sqlite_dialect
+        from sqlalchemy.schema import CreateTable
+
+        from app.models import EmergencyStop
+        staging.execute(str(CreateTable(EmergencyStop.__table__).compile(
+            dialect=sqlite_dialect.dialect())))
+    staging.execute("delete from emergency_stop")
+    staging.execute("insert into emergency_stop (id, active, reason, changed_by, changed_at, "
+                    "version) values (1, 1, ?, ?, ?, 1)",
+                    ("restore: the current emergency-stop state could not be read, so the "
+                     "restored database starts with the stop ACTIVE", actor[:64],
+                     _sqlite_time(now)))
+    log.warning("restore: current emergency-stop state unreadable; restored database has it "
+                "ACTIVE")
+    return 1
+
+
 def _copy_into_staging(backup_path: Path, staging_path: Path) -> None:
     # Python's backup() retries a busy SOURCE forever. Take the backup file's read lock first,
     # bounded by the busy timeout, and copy while holding it: the copy can then never be busy.
@@ -264,7 +300,7 @@ def _prepare_staging(backup_path: Path, live: sqlite3.Connection | None, staging
     """Build the database exactly as it will be after the restore, in a private staging file:
     the backup's business data with the CURRENT security state kept, in ONE transaction:
 
-    * shared Amazon rate-limit state and login lockouts - not rolled back;
+    * shared Amazon rate-limit state, login lockouts and the emergency stop - not rolled back;
     * user accounts (activation, role, password hash) - an older backup can neither reactivate
       an account, nor bring back an old password, nor restore an old role. Only if the current
       database has no accounts at all are the backup's kept;
@@ -277,7 +313,7 @@ def _prepare_staging(backup_path: Path, live: sqlite3.Connection | None, staging
     st = sqlite3.connect(staging_path, isolation_level=None)
     try:
         st.execute("begin immediate")
-        rate_limits = throttles = users = audit_rows = 0
+        rate_limits = throttles = users = audit_rows = stop_rows = operation_rows = 0
         backup_users = ({u for (u,) in st.execute("select username from users")}
                         if "users" in _tables(st) else set())
         current_users: set[str] = set()
@@ -285,6 +321,12 @@ def _prepare_staging(backup_path: Path, live: sqlite3.Connection | None, staging
             # Amazon's real allowance and current lockouts must not roll back with the data.
             rate_limits = _carry_rows(live, st, "api_rate_limits")
             throttles = _carry_rows(live, st, "login_throttle")
+            # An older backup must never lift (or switch on) the emergency stop; if the current
+            # state cannot be read, the restored database starts with it ACTIVE (fail closed).
+            stop_rows = _carry_stop(live, st, actor, now)
+            # Price-change operations are safety state too: an older backup must not make an
+            # uncertain change disappear (that would unblock its SKU). Kept like the audit log.
+            operation_rows = _carry_rows(live, st, "price_operations")
             if "users" in _tables(live):
                 current_users = {u for (u,) in live.execute("select username from users")}
             if current_users:
@@ -309,6 +351,8 @@ def _prepare_staging(backup_path: Path, live: sqlite3.Connection | None, staging
         details = {"backup": str(backup_path), "safety_backup": str(safety) if safety else None,
                    "sessions_revoked": revoked,
                    "preserved": {"rate_limits": rate_limits, "login_throttles": throttles,
+                                 "emergency_stop": stop_rows,
+                                 "price_operations": operation_rows,
                                  "users": users, "audit_rows": audit_rows,
                                  "price_changes_last_24h": price_24h},
                    "backup_only_users_not_restored": backup_only,
